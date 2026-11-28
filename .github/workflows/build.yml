@@ -46,13 +46,16 @@ jobs:
         include:
           - os: windows-latest
             tools: windows
+            sep: ";"
           - os: macos-latest
             tools: darwin
+            sep: ":"
           - os: ubuntu-latest
             tools: linux
+            sep: ":"
     runs-on: ${{ matrix.os }}
     env:
-      SEP: ${{ runner.os == 'Windows' && ';' || ':' }}
+      SEP: ${{ matrix.sep }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
