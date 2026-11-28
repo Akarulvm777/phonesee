@@ -136,7 +136,9 @@ def local_ipv4s():
 
 
 def discover_phones(timeout=1.5):
-    """Ask the local network 'PHONECAM?' and collect replies -> [(ip, name)]."""
+    """Ask the local network 'PHONECAM?' -> [(ip, name, kind)], USB-tethering addresses first.
+
+    kind: "tether" (USB cable network, fast) or "wifi"."""
     targets = {"255.255.255.255"} | {ip.rsplit(".", 1)[0] + ".255" for ip in local_ipv4s()}
     targets |= {t for t in os.environ.get("PHONECAM_DISCOVER_EXTRA", "").split(",") if t}
     found = {}
@@ -156,15 +158,20 @@ def discover_phones(timeout=1.5):
                     except OSError:
                         pass
             try:
-                data, (ip, _) = s.recvfrom(1024)
+                data, (ip, _) = s.recvfrom(2048)
                 info = json.loads(data)
                 if info.get("phonecam") == 1:
-                    found[ip] = info.get("name", "phone")
+                    name = info.get("name", "phone")
+                    found.setdefault(ip, (name, "wifi"))
+                    for a in info.get("addrs", []):          # all of the phone's addresses
+                        if a.get("ip"):
+                            found[a["ip"]] = (name, a.get("kind", "wifi"))
             except (socket.timeout, ValueError, OSError):
                 pass
     finally:
         s.close()
-    return list(found.items())
+    items = [(ip, n, k) for ip, (n, k) in found.items()]
+    return sorted(items, key=lambda t: 0 if t[2] == "tether" else 1)
 
 
 # ===================================================================== adb
@@ -404,6 +411,7 @@ class Engine:
         self.link = None                         # "usb" | "wifi" while connected
         self.usb_status = ""
         self._wifi_fails = 0
+        self._wifi_kind = cfg.get("wifi_kind", "wifi")
         self._ever_connected = False
         self.phone_status = {}           # heartbeat from the phone (frames seen/encoded, problems)
         self._last_frame_t = 0.0
@@ -547,33 +555,34 @@ class Engine:
         self.wifi_code = self.wifi_ip = None
         self.wifi_note = ""
         self._save_wifi()
-        if self.link == "wifi" and self._sock:
+        if self.link in ("wifi", "tether") and self._sock:
             hard_close(self._sock)
 
     def _save_wifi(self):
         cfg = load_config()
-        cfg["wifi_code"], cfg["wifi_ip"] = self.wifi_code, self.wifi_ip
+        cfg["wifi_code"], cfg["wifi_ip"], cfg["wifi_kind"] = self.wifi_code, self.wifi_ip, getattr(self, "_wifi_kind", "wifi")
         save_config(cfg)
 
     def _wifi_candidates(self):
-        """Addresses to try for the Wi-Fi phone: the saved one first, otherwise everything discovery finds."""
+        """[(ip, kind)] to try: USB tethering first (fast cable), then the saved / found Wi-Fi addresses."""
         if self.wifi_ip and self._wifi_fails < 2:
-            return [self.wifi_ip]
-        self.wifi_note = "Looking for the phone on Wi-Fi…"
-        self._set_status("Looking for the phone on Wi-Fi… (on the phone: open PhoneCam, tap the Wi-Fi button)")
+            return [(self.wifi_ip, self._wifi_kind)]
+        self.wifi_note = "Looking for the phone (Wi-Fi / USB tethering)…"
+        self._set_status("Looking for the phone… (on the phone: open PhoneCam, tap the Wi-Fi button)")
         phones = discover_phones()
         if not phones:
-            self.wifi_note = ("Phone not found on Wi-Fi. Check: PhoneCam open on the phone, Wi-Fi switch ON there, "
-                              "same Wi-Fi network as this PC. You can also type the phone address shown under the code.")
-            self._set_status("Phone not found on Wi-Fi - retrying…")
+            self.wifi_note = ("Phone not found. Check: PhoneCam open on the phone with its Wi-Fi switch ON, and the phone "
+                              "on the same Wi-Fi as this PC (or USB tethering on). You can also type the phone address "
+                              "shown under the code.")
+            self._set_status("Phone not found - retrying…")
             return []
-        self._log(f"Found on Wi-Fi: {', '.join(f'{n} ({i})' for i, n in phones)}")
-        ips = [ip for ip, _ in phones]
-        if self.wifi_ip in ips:                       # last working address first
-            ips.remove(self.wifi_ip)
-            ips.insert(0, self.wifi_ip)
+        self._log("Found: " + ", ".join(f"{n} {i} ({k})" for i, n, k in phones))
+        cands = [(ip, k) for ip, _, k in phones]
+        tether = [c for c in cands if c[1] == "tether"]
+        rest = [c for c in cands if c[1] != "tether"]
+        rest.sort(key=lambda c: 0 if c[0] == self.wifi_ip else 1)   # last working Wi-Fi address next
         self._wifi_fails = 0
-        return ips
+        return tether + rest
 
     def _ensure_phone_app(self, serial):
         """Install PhoneCam on the phone, or update it, from the copy bundled in this PC app."""
@@ -616,8 +625,8 @@ class Engine:
                 if not cands:
                     time.sleep(2)
                     continue
-                for ip in cands:
-                    if self._session(ip, self.wifi_code, "wifi") or self.wifi_wrong or self._stop.is_set():
+                for ip, kind in cands:
+                    if self._session(ip, self.wifi_code, kind) or self.wifi_wrong or self._stop.is_set():
                         break
                 else:
                     self._wifi_fails = 2              # none answered: search the network again next time
@@ -640,7 +649,7 @@ class Engine:
         except (OSError, ConnectionError, struct.error, ValueError) as e:
             if self.connected:
                 self._log(f"Stream ended: {type(e).__name__}: {e}")
-            elif link == "wifi":
+            elif link in ("wifi", "tether"):
                 self._wifi_fails += 1
                 self._log(f"Wi-Fi: no answer from {host} ({type(e).__name__})")
         except Exception:                          # never let the connection thread die
@@ -652,31 +661,41 @@ class Engine:
         self.link = None
         self.fps_now = 0.0
         if not self._stop.is_set():
-            if link == "wifi" and not self.wifi_wrong:
-                self._set_status("Wi-Fi: reconnecting to the phone…")
+            if link in ("wifi", "tether") and not self.wifi_wrong:
+                self._set_status("Reconnecting to the phone…")
             elif link == "usb" and self.use_adb:
                 self._set_status("Waiting for the PhoneCam app on the phone… (open it if it's closed)")
             elif not self.use_adb:
                 self._set_status(f"Waiting for stream on {host}:{PHONE_PORT}…")
-            if was_connected or link != "wifi":
+            if was_connected or link not in ("wifi", "tether"):
                 time.sleep(1)
         return was_connected
 
     def _watch_for_cable(self, sock, done):
-        """While on Wi-Fi: if the phone gets plugged in (and USB works), switch to the cable."""
+        """While on Wi-Fi: switch to the cable as soon as it works (adb USB, or USB tethering)."""
+        n = 0
         while not done.wait(4):
-            if not self.adb:
-                continue
-            try:
-                devs, _ = self.adb.devices()
-            except Exception:
-                continue
-            if any(d[1] == "device" for d in devs):
-                self._log("USB cable detected - switching from Wi-Fi to the cable")
-                hard_close(sock)
-                return
+            n += 1
+            if self.adb:
+                try:
+                    devs, _ = self.adb.devices()
+                    if any(d[1] == "device" for d in devs):
+                        self._log("USB cable detected - switching from Wi-Fi to the cable")
+                        hard_close(sock)
+                        return
+                except Exception:
+                    pass
+            if n % 2 == 0:                                  # every ~8 s: did USB tethering come on?
+                try:
+                    tether = [p for p in discover_phones(timeout=0.8) if p[2] == "tether"]
+                except Exception:
+                    tether = []
+                if tether:
+                    self._log(f"USB tethering detected ({tether[0][0]}) - switching from Wi-Fi to the cable")
+                    self.wifi_ip, self._wifi_kind, self._wifi_fails = tether[0][0], "tether", 0
+                    hard_close(sock)
+                    return
 
-    # ---- commands to the phone
     def send(self, cmd: dict):
         s = self._sock
         if not s:
@@ -723,18 +742,18 @@ class Engine:
             self.link = link
             self._ever_connected = True
             done = threading.Event()
-            if link == "wifi":
+            if link in ("wifi", "tether"):
                 self._wifi_fails = 0
-                self.wifi_note = f"Connected over Wi-Fi ({host})"
-                if host != self.wifi_ip:
-                    self.wifi_ip = host
+                self.wifi_note = (f"Connected through the USB cable (tethering, {host})" if link == "tether"
+                                  else f"Connected over Wi-Fi ({host})")
+                self.wifi_ip, self._wifi_kind = host, link
                 self._save_wifi()
-                if self.use_adb:
+                if link == "wifi":
                     threading.Thread(target=self._watch_for_cable, args=(s, done), daemon=True).start()
             self.connected = True
             self.receiving = False
             self.phone_status = {}
-            self._log(f"Connected to the phone app via {'Wi-Fi ' + host if link == 'wifi' else 'USB'}")
+            self._log(f"Connected to the phone app via {dict(wifi='Wi-Fi ', tether='USB tethering ').get(link, 'USB')}{host if link != 'usb' else ''}")
             self._set_status("Connected - waiting for the camera picture…")
             n, t0 = 0, time.monotonic()
             self._last_frame_t = time.monotonic()

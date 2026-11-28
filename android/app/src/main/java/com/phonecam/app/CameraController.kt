@@ -114,6 +114,19 @@ class CameraController(
         private set
     var viaWifi by mutableStateOf(false)
         private set
+    /** "usb" (adb), "tether" (USB tethering) or "wifi" for the connected PC. */
+    var link by mutableStateOf("usb")
+        private set
+    /** On plain Wi-Fi: stream 720p and adapt picture quality to the link (smoother). */
+    var wifiSmooth by mutableStateOf(true)
+        private set
+    /** Picture quality actually used right now (auto-lowered on a slow Wi-Fi). */
+    var liveJpeg by mutableIntStateOf(88)
+        private set
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+    /** USB tethering is on (cable network to the PC, no USB debugging needed). */
+    var tetherActive by mutableStateOf(false)
+        private set
     var wrongCodeAt by mutableStateOf(0L)
         private set
     private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
@@ -127,7 +140,8 @@ class CameraController(
         pairCode = prefs.getString("pairCode", null) ?: newPairCode()
         server.pairCode = pairCode
         server.deviceName = android.os.Build.MANUFACTURER.replaceFirstChar { it.uppercase() } + " " + android.os.Build.MODEL
-        server.onClientChanged = { c -> main.post { connected = c; viaWifi = c && server.clientIsWifi; if (c) broadcastState() } }
+        wifiSmooth = prefs.getBoolean("wifiSmooth", true)
+        server.onClientChanged = { c -> main.post { onClient(c) } }
         server.onCommand = { cmd -> main.post { handleCommand(cmd) } }
         server.onWrongCode = { main.post { wrongCodeAt = System.currentTimeMillis() } }
         server.start()
@@ -163,13 +177,12 @@ class CameraController(
         server.pairCode = pairCode
     }
 
-    private fun localWifiAddress(): String? = try {
-        java.net.NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
-            .sortedBy { if (it.name.startsWith("wlan")) 0 else 1 }
-            .flatMap { it.inetAddresses.toList() }
-            .firstOrNull { it is java.net.Inet4Address && it.isSiteLocalAddress }?.hostAddress
-    } catch (_: Exception) { null }
+    /** Address to show under the code: the USB tethering one first (faster), else Wi-Fi. */
+    private fun localWifiAddress(): String? {
+        val addrs = server.localAddresses()
+        tetherActive = addrs.any { it.second == "tether" }
+        return addrs.firstOrNull()?.first
+    }
 
     // ------------------------------------------------------------------ lifecycle
     fun start() {
@@ -206,6 +219,7 @@ class CameraController(
 
     fun release() {
         multicastLock?.release()
+        wifiLock?.release()
         server.stop()
         analysisExecutor.shutdown()
     }
@@ -217,14 +231,66 @@ class CameraController(
             lastFrames = n
             frameSize = lastFrameSize
             ticks++
-            if (wifiMode && (ticks % 5 == 0 || wifiAddress == null)) wifiAddress = localWifiAddress()
+            if (ticks % 3 == 0 || (wifiMode && wifiAddress == null)) wifiAddress = localWifiAddress()
             checkHealth()
             tick()
         }, 1000)
     }
 
     /** Every second: notice a stalled camera, retry it, and tell the PC how things are going. */
+    private fun onClient(c: Boolean) {
+        connected = c
+        viaWifi = c && server.clientIsWifi
+        val newLink = if (c) server.clientLink else "usb"
+        val resChanges = effectiveRes(newLink) != effectiveRes(link)
+        link = newLink
+        liveJpeg = settings.jpeg
+        jpegQuality = settings.jpeg
+        // Keep the phone's Wi-Fi radio at full speed while streaming over Wi-Fi (no power-save stutter).
+        if (c && link == "wifi") {
+            if (wifiLock == null) {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+                @Suppress("DEPRECATION")
+                val mode = if (android.os.Build.VERSION.SDK_INT >= 29) android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                           else android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                wifiLock = wm.createWifiLock(mode, "phonecam").apply { setReferenceCounted(false) }
+            }
+            wifiLock?.acquire()
+        } else {
+            wifiLock?.release()
+        }
+        if (resChanges) bind()
+        if (c) broadcastState()
+    }
+
+    /** 720p over plain Wi-Fi when "smooth" is on; full chosen quality on cable (adb or tethering). */
+    private fun effectiveRes(forLink: String = link): Int =
+        if (forLink == "wifi" && wifiSmooth && resIndex > 0) 0 else resIndex
+
+    fun changeWifiSmooth(on: Boolean) {
+        wifiSmooth = on
+        prefs.edit().putBoolean("wifiSmooth", on).apply()
+        liveJpeg = settings.jpeg; jpegQuality = settings.jpeg
+        if (connected && link == "wifi") bind()
+    }
+
+    /** Every second on Wi-Fi: lower picture quality when the link can't keep up, raise it when it can. */
+    private fun adaptQuality() {
+        if (!connected || link != "wifi" || !wifiSmooth) return
+        val ack = server.ackMs
+        val target = settings.fps
+        val q = liveJpeg
+        liveJpeg = when {
+            ack > 150 || fps < target * 0.6f -> maxOf(40, q - 10)
+            ack > 90 || fps < target * 0.8f -> maxOf(40, q - 4)
+            ack < 50 && fps >= target * 0.9f -> minOf(settings.jpeg, q + 2)
+            else -> q
+        }
+        jpegQuality = liveJpeg
+    }
+
     private fun checkHealth() {
+        adaptQuality()
         val seen = framesSeen
         noFrameSeconds = if (seen == lastSeen && camera != null) noFrameSeconds + 1 else 0
         lastSeen = seen
@@ -334,7 +400,7 @@ class CameraController(
             .put("resolution", resIndex)
             .put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL)
             .put("appVersion", BuildConfig.VERSION_NAME)
-            .put("link", if (server.clientIsWifi) "wifi" else "usb"))
+            .put("link", server.clientLink))
     }
 
     private fun save() {
@@ -413,10 +479,10 @@ class CameraController(
         val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
         val selector = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
-            .setResolutionStrategy(ResolutionStrategy(RESOLUTIONS[resIndex].size,
+            .setResolutionStrategy(ResolutionStrategy(RESOLUTIONS[effectiveRes()].size,
                 ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
             // Only 1440p/4K may use slower high-resolution sensor modes; 720p/1080p stay at full frame rate.
-            .setAllowedResolutionMode(if (resIndex >= 2) ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
+            .setAllowedResolutionMode(if (effectiveRes() >= 2) ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
                 else ResolutionSelector.PREFER_CAPTURE_RATE_OVER_HIGHER_RESOLUTION)
             .build()
 
@@ -494,7 +560,7 @@ class CameraController(
         val s = settings
         val c = caps
         val ctl = cam.cameraControl
-        jpegQuality = s.jpeg
+        jpegQuality = if (connected && link == "wifi" && wifiSmooth) minOf(liveJpeg, s.jpeg) else s.jpeg
 
         ctl.setZoomRatio(s.zoom)
         if (c.hasFlash) ctl.enableTorch(s.torch)

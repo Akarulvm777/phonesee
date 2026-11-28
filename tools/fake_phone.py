@@ -6,6 +6,7 @@
 
 Test modes:  --stall    connect but never send camera frames (like a stuck camera)
              --corrupt  send a broken frame every 10th frame
+             --kind-file F   with --code: report the address kind written in file F ("wifi" or "tether")
              --code 123456   Wi-Fi mode: answer discovery on UDP 4748 and require this code
                              (a PC that sends nothing within 0.5 s is treated as USB)
 
@@ -104,7 +105,14 @@ def discovery():
     while True:
         data, addr = u.recvfrom(256)
         if data.startswith(b"PHONECAM?"):
-            u.sendto(json.dumps({"phonecam": 1, "name": "Fake Phone", "port": PORT}).encode(), addr)
+            kind = "wifi"
+            if "--kind-file" in sys.argv:
+                try:
+                    kind = open(sys.argv[sys.argv.index("--kind-file") + 1]).read().strip() or "wifi"
+                except OSError:
+                    pass
+            u.sendto(json.dumps({"phonecam": 1, "name": "Fake Phone", "port": PORT,
+                                 "addrs": [{"ip": "127.0.0.1", "kind": kind}]}).encode(), addr)
 
 
 if CODE:

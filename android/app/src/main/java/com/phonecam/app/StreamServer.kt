@@ -12,6 +12,9 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -52,9 +55,16 @@ class StreamServer(private val port: Int) {
     @Volatile private var running = false
     @Volatile var clientConnected = false
         private set
-    /** True when the current PC is connected over Wi-Fi (false = USB cable). */
+    /** True when the current PC is connected over the network (Wi-Fi or USB tethering), false = adb USB. */
     @Volatile var clientIsWifi = false
         private set
+    /** "usb" (adb), "tether" (USB tethering cable) or "wifi". */
+    @Volatile var clientLink = "usb"
+        private set
+    /** Smoothed time from sending a frame to the PC confirming it (ms): high = link is overloaded. */
+    @Volatile var ackMs = 0.0
+        private set
+    private val sendTimes = ConcurrentLinkedQueue<Long>()
     @Volatile var sentFrames = 0L
         private set
     @Volatile private var serverSocket: ServerSocket? = null
@@ -129,7 +139,9 @@ class StreamServer(private val port: Int) {
                         ds.receive(p)
                         if (String(p.data, 0, p.length).startsWith("PHONECAM?")) {
                             val reply = JSONObject().put("phonecam", 1).put("name", deviceName)
-                                .put("port", port).toString().toByteArray()
+                                .put("port", port).put("addrs", org.json.JSONArray(localAddresses().map {
+                                    JSONObject().put("ip", it.first).put("kind", it.second)
+                                })).toString().toByteArray()
                             ds.send(DatagramPacket(reply, reply.size, p.address, p.port))
                         }
                     }
@@ -137,6 +149,21 @@ class StreamServer(private val port: Int) {
             } catch (_: IOException) {
             }
         }
+    }
+
+    /** The phone's IPv4 addresses with their kind: "tether" (USB tethering) or "wifi". */
+    fun localAddresses(): List<Pair<String, String>> = try {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { ni -> ni.inetAddresses.toList().filterIsInstance<Inet4Address>().map { it.hostAddress!! to kindOf(ni.name) } }
+            .filter { it.second != "other" }
+            .sortedBy { if (it.second == "tether") 0 else 1 }
+    } catch (_: Exception) { emptyList() }
+
+    private fun kindOf(iface: String): String = when {
+        iface.startsWith("rndis") || iface.startsWith("usb") || iface.startsWith("ncm") -> "tether"
+        iface.startsWith("wlan") || iface.startsWith("swlan") || iface.startsWith("ap") || iface.startsWith("eth") -> "wifi"
+        else -> "other"
     }
 
     /** True when the PC still has MAX_IN_FLIGHT frames to process: skip encoding (saves battery/heat). */
@@ -175,7 +202,12 @@ class StreamServer(private val port: Int) {
         latest.set(null)
         permits = Semaphore(MAX_IN_FLIGHT)
         val myPermits = permits
+        sendTimes.clear()
+        ackMs = 0.0
         clientIsWifi = viaWifi
+        clientLink = if (!viaWifi) "usb" else try {
+            NetworkInterface.getByInetAddress(s.localAddress)?.name?.let { kindOf(it) }?.takeIf { it != "other" } ?: "wifi"
+        } catch (_: Exception) { "wifi" }
         clientConnected = true
         onClientChanged?.invoke(true)
 
@@ -183,6 +215,10 @@ class StreamServer(private val port: Int) {
             try {
                 reader.forEachLine { line ->
                     if (line == "{\"a\":1}") {
+                        sendTimes.poll()?.let { t ->
+                            val ms = (System.nanoTime() - t) / 1e6
+                            ackMs = if (ackMs == 0.0) ms else ackMs * 0.85 + ms * 0.15
+                        }
                         if (myPermits.availablePermits() < MAX_IN_FLIGHT) myPermits.release()
                     } else if (line.isNotBlank()) {
                         try { onCommand?.invoke(JSONObject(line)) } catch (_: Exception) {}
@@ -224,6 +260,7 @@ class StreamServer(private val port: Int) {
                     out.writeShort(frame.rotation)
                     out.writeShort(if (frame.front) 1 else 0)
                     out.write(frame.jpeg)
+                    sendTimes.add(System.nanoTime())
                     sentFrames++
                 }
                 if (state != null || status != null || frame != null) out.flush()

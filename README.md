@@ -41,7 +41,13 @@ for the phone camera, and every camera setting can be changed from either the ph
   Type the code in **Connection** in the PC app and click **Connect**. The PC finds the phone on your network
   (same Wi-Fi needed) and reconnects by itself next time. Without the code, nobody else on the network can connect.
   If the phone isn't found (some networks block searching), also type the phone address shown under the code.
-* Plugging the cable in while on Wi-Fi switches to the cable; unplugging falls back to Wi-Fi.
+* **Cable without USB debugging (USB tethering):** plug the phone in and turn on *Settings → Network → Hotspot &
+  tethering → USB tethering* (Samsung: *Connections → Mobile Hotspot and Tethering*). With the phone's Wi-Fi switch on in
+  PhoneCam, the PC connects through the cable with the same code: as smooth as USB, no Developer options.
+  Tip: turn off mobile data on the phone so the PC doesn't use it for internet.
+* Plugging the cable in (USB debugging or tethering) while on Wi-Fi switches to the cable; unplugging falls back to Wi-Fi.
+* **Smoother on Wi-Fi** (on by default): 720p over plain Wi-Fi and picture quality that adapts to how fast the link is;
+  the phone also keeps its Wi-Fi at full speed while streaming. The cable always gets full quality.
 
 ## Install
 

@@ -253,7 +253,8 @@ class App(ctk.CTk):
         self.link_lbl = conn.add(ctk.CTkLabel(conn, text="", text_color=TEXT, anchor="w",
                                               font=ctk.CTkFont(weight="bold")))
         conn.add(ctk.CTkLabel(conn, text="USB cable is used automatically (best picture, least delay). "
-                                         "No cable? On the phone tap the Wi-Fi button and type its code here:",
+                                         "No USB debugging? Turn on USB tethering on the phone, or use Wi-Fi: "
+                                         "tap the Wi-Fi button on the phone and type its code here:",
                               text_color=MUTED, font=ctk.CTkFont(size=11), anchor="w", justify="left",
                               wraplength=310))
         row = ctk.CTkFrame(conn, fg_color="transparent")
@@ -368,7 +369,9 @@ class App(ctk.CTk):
 
     def _update_connection_card(self):
         e = self.e
-        if e.connected and e.link == "wifi":
+        if e.connected and e.link == "tether":
+            link = "● Connected by USB cable (tethering)"
+        elif e.connected and e.link == "wifi":
             link = f"● Connected over Wi-Fi ({e.wifi_ip})"
         elif e.connected:
             link = "● Connected by USB cable"
@@ -568,7 +571,7 @@ class App(ctk.CTk):
         self.vcam_lbl.configure(
             text=f"✓ Webcam ready: {cam}" if cam else "Webcam not available. " + vcam_help())
         if live:
-            via = "Wi-Fi" if e.link == "wifi" else "USB"
+            via = {"wifi": "Wi-Fi", "tether": "USB tethering"}.get(e.link, "USB")
             self.info_lbl.configure(text=f"via {via}  ·  {e.src_size}  ·  {e.fps_now:.0f} fps  ·  PC {e.proc_ms:.0f} ms/frame")
         elif e.connected:
             ps = e.phone_status

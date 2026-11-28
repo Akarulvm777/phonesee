@@ -256,7 +256,8 @@ fun StatusPill(c: CameraController) {
         Text(
             when {
                 c.problem != null -> c.problem!!
-                c.connected -> "Live via ${if (c.viaWifi) "Wi-Fi" else "USB"}  ·  ${c.frameSize}  ·  ${c.fps.roundToInt()} fps"
+                c.connected -> "Live via ${linkName(c.link)}  ·  ${c.frameSize}  ·  ${c.fps.roundToInt()} fps"
+                c.wifiMode && c.tetherActive -> "USB tethering on  ·  code ${c.pairCode.chunked(3).joinToString(" ")}"
                 c.wifiMode -> "Wi-Fi code ${c.pairCode.chunked(3).joinToString(" ")}  ·  or plug in USB"
                 else -> "Plug the USB cable into your PC"
             },
@@ -358,11 +359,11 @@ fun QuickBrightness(c: CameraController) {
 @Composable
 fun WifiSheet(c: CameraController) {
     val recentWrong = System.currentTimeMillis() - c.wrongCodeAt < 15_000
-    Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 8.dp),
+    Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
+        .padding(horizontal = 24.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("Connect over Wi-Fi", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Hint("No cable needed. The USB cable still gives the best picture and the least delay, and is used automatically when plugged in.")
-        SwitchRow("Allow Wi-Fi connection", "Phone and PC must be on the same Wi-Fi", c.wifiMode) { c.enableWifi(it) }
+        Text("Wi-Fi & cable without debugging", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        SwitchRow("Allow connection with a code", "Over Wi-Fi, or over the USB cable with USB tethering", c.wifiMode) { c.enableWifi(it) }
         if (c.wifiMode) {
             Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 modifier = Modifier.fillMaxWidth()) {
@@ -372,21 +373,39 @@ fun WifiSheet(c: CameraController) {
                     Text(c.pairCode.chunked(3).joinToString("  "), fontSize = 44.sp, fontWeight = FontWeight.Bold,
                         color = Accent, letterSpacing = 4.sp)
                     Spacer(Modifier.height(6.dp))
-                    Text(c.wifiAddress?.let { "Phone address: $it" } ?: "Not on Wi-Fi - connect the phone to Wi-Fi",
+                    Text(c.wifiAddress?.let { "Phone address: $it" + if (c.tetherActive) "  (USB cable)" else "" }
+                        ?: "Not on Wi-Fi - connect the phone to Wi-Fi or turn on USB tethering",
                         color = if (c.wifiAddress == null) Waiting else MaterialTheme.colorScheme.secondary, fontSize = 13.sp)
                 }
             }
             if (recentWrong) Text("A PC just tried a wrong code.", color = Waiting, fontSize = 13.sp)
-            if (c.connected) Text(if (c.viaWifi) "● Connected over Wi-Fi" else "● Connected over USB",
+            if (c.connected) Text("● Connected via ${linkName(c.link)}" +
+                if (c.link == "wifi" && c.wifiSmooth) "  ·  picture quality ${c.liveJpeg}%" else "",
                 color = Live, fontWeight = FontWeight.Medium)
+
+            // Cable without USB debugging
+            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(if (c.tetherActive) "✓ USB tethering is on" else "Use the cable without USB debugging",
+                        fontWeight = FontWeight.SemiBold, color = if (c.tetherActive) Live else Color.White)
+                    Hint(if (c.tetherActive) "The PC can now connect through the cable: fast and smooth, no debugging needed."
+                         else "Plug the phone into the PC, then turn on Settings > Network > Hotspot & tethering > " +
+                              "USB tethering. The PC then connects through the cable with this code: as smooth as USB, " +
+                              "no Developer options. (Tip: turn off mobile data so the PC doesn't use it for internet.)")
+                }
+            }
+            SwitchRow("Smoother on Wi-Fi", "720p and automatic picture quality over Wi-Fi (cable always gets full quality)",
+                c.wifiSmooth) { c.changeWifiSmooth(it) }
             TextButton(onClick = { c.regenerateCode() }) {
                 Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("New code")
             }
-            Hint("Tip: 5 GHz Wi-Fi works best. If it's choppy, pick 720p.")
         }
         Spacer(Modifier.height(8.dp))
     }
 }
+
+fun linkName(link: String) = when (link) { "tether" -> "USB cable (tethering)"; "wifi" -> "Wi-Fi"; else -> "USB" }
 
 // ====================================================================== settings sheet
 @Composable
