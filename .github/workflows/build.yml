@@ -1,0 +1,106 @@
+name: Build PhoneCam
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.14.3" }
+      - name: Build APK
+        run: gradle -p android assembleRelease --no-daemon
+      - name: Rename
+        run: cp android/app/build/outputs/apk/release/app-release.apk PhoneCam.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: PhoneCam-Android, path: PhoneCam.apk }
+
+  pc:
+    name: PC app (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            tools: windows
+          - os: macos-latest
+            tools: darwin
+          - os: ubuntu-latest
+            tools: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r pc/requirements.txt pyinstaller
+      - name: Download adb (Android platform-tools)
+        shell: bash
+        run: |
+          curl -sSfL -o pt.zip https://dl.google.com/android/repository/platform-tools-latest-${{ matrix.tools }}.zip
+          unzip -q pt.zip
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam \
+            --add-binary "platform-tools/adb.exe;." \
+            --add-binary "platform-tools/AdbWinApi.dll;." \
+            --add-binary "platform-tools/AdbWinUsbApi.dll;." \
+            pc/phonecam.py
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\PhoneCam.iss
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with: { name: PhoneCam-Windows, path: dist-installer/PhoneCam-Setup-Windows.exe }
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam \
+            --osx-bundle-identifier com.phonecam.pc \
+            --add-binary "platform-tools/adb:." pc/phonecam.py
+          mkdir -p dmg && cp -R dist/PhoneCam.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname PhoneCam -srcfolder dmg -ov -format UDZO PhoneCam-macOS.dmg
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with: { name: PhoneCam-macOS, path: PhoneCam-macOS.dmg }
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          pyinstaller --noconfirm --onefile --name phonecam --collect-binaries pyvirtualcam \
+            --add-binary "platform-tools/adb:." pc/phonecam.py
+          mkdir -p pkg/phonecam && cp dist/phonecam installer/install-linux.sh pkg/phonecam/
+          tar -C pkg -czf PhoneCam-Linux.tar.gz phonecam
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with: { name: PhoneCam-Linux, path: PhoneCam-Linux.tar.gz }
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android, pc]
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - uses: softprops/action-gh-release@v2
+        with: { files: out/* }

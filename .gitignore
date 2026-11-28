@@ -1,0 +1,9 @@
+__pycache__/
+build/
+dist/
+dist-installer/
+*.spec
+android/.gradle/
+android/app/build/
+android/local.properties
+platform-tools/
