@@ -80,6 +80,7 @@ data class Caps(
     val awb: List<String> = listOf("auto"),
     val awbLock: Boolean = false,
     val fps: List<Int> = listOf(30),
+    val fpsRanges: List<Pair<Int, Int>> = emptyList(),
     val stabilization: Boolean = false,
     val ois: Boolean = false,
     val noise: List<String> = emptyList(),
@@ -121,6 +122,11 @@ data class Caps(
             "fast" to CameraMetadata.NOISE_REDUCTION_MODE_FAST,
             "hq" to CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY,
         )
+        /** Best supported AE fps range for [fps]: fixed (fps,fps) if possible, otherwise (x,fps). */
+        fun fpsRange(c: Caps, fps: Int): android.util.Range<Int>? =
+            c.fpsRanges.filter { it.second == fps }.maxByOrNull { it.first }
+                ?.let { android.util.Range(it.first, it.second) }
+
         val EDGE = linkedMapOf(
             "off" to CameraMetadata.EDGE_MODE_OFF,
             "fast" to CameraMetadata.EDGE_MODE_FAST,
@@ -167,6 +173,7 @@ data class Caps(
                 awbLock = c.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) ?: false,
                 fps = fpsRanges?.map { it.upper }?.filter { it >= 10 }?.distinct()?.sorted()
                     ?.ifEmpty { null } ?: listOf(30),
+                fpsRanges = fpsRanges?.map { it.lower to it.upper } ?: emptyList(),
                 stabilization = vstab.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON),
                 ois = ois.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON),
                 noise = names(NOISE, nr),

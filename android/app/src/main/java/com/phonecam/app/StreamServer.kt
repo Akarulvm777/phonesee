@@ -19,6 +19,7 @@ import kotlin.concurrent.thread
  * Phone -> PC:  "PCAM" + u8 version(2), then messages:
  *     u8 1 (frame): i32 jpegLength, u16 rotationDegrees, u16 flags(bit0 = front camera), jpeg
  *     u8 2 (state): i32 length, UTF-8 JSON {caps, settings, lenses, lens, resolutions, resolution}
+ *     u8 3 (status, every second): i32 length, UTF-8 JSON {seen, encoded, errors, lastError, problem}
  * PC -> phone:  one JSON command per line, e.g. {"set":{"iso":400}}, {"lens":1}, {"tap":[0.5,0.5]}
  *                and {"a":1} after the PC has finished each frame (flow control).
  *
@@ -32,6 +33,7 @@ class StreamServer(private val port: Int) {
 
     private val latest = AtomicReference<Frame?>(null)
     private val pendingState = AtomicReference<ByteArray?>(null)
+    private val pendingStatus = AtomicReference<ByteArray?>(null)
     private val lock = Object()
     @Volatile private var permits = Semaphore(MAX_IN_FLIGHT)
     @Volatile private var running = false
@@ -93,9 +95,11 @@ class StreamServer(private val port: Int) {
             out.flush()
             while (running && !s.isClosed) {
                 val state: ByteArray?
+                val status: ByteArray?
                 synchronized(lock) {
-                    if (latest.get() == null && pendingState.get() == null) lock.wait(500)
+                    if (latest.get() == null && pendingState.get() == null && pendingStatus.get() == null) lock.wait(500)
                     state = pendingState.getAndSet(null)
+                    status = pendingStatus.getAndSet(null)
                 }
                 var frame: Frame? = null
                 if (latest.get() != null && myPermits.tryAcquire(200, TimeUnit.MILLISECONDS)) {
@@ -107,6 +111,11 @@ class StreamServer(private val port: Int) {
                     out.writeInt(state.size)
                     out.write(state)
                 }
+                if (status != null) {
+                    out.writeByte(3)
+                    out.writeInt(status.size)
+                    out.write(status)
+                }
                 if (frame != null) {
                     out.writeByte(1)
                     out.writeInt(frame.jpeg.size)
@@ -115,7 +124,7 @@ class StreamServer(private val port: Int) {
                     out.write(frame.jpeg)
                     sentFrames++
                 }
-                if (state != null || frame != null) out.flush()
+                if (state != null || status != null || frame != null) out.flush()
             }
         } catch (_: IOException) {
         } catch (_: InterruptedException) {
@@ -134,6 +143,12 @@ class StreamServer(private val port: Int) {
 
     fun sendState(json: JSONObject) {
         pendingState.set(json.toString().toByteArray())
+        synchronized(lock) { lock.notifyAll() }
+    }
+
+    /** Small heartbeat so the PC knows the link is alive even when no frames come. */
+    fun sendStatus(json: JSONObject) {
+        pendingStatus.set(json.toString().toByteArray())
         synchronized(lock) { lock.notifyAll() }
     }
 

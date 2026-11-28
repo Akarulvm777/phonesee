@@ -7,7 +7,6 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.os.Handler
 import android.os.Looper
-import android.util.Range
 import android.util.Size
 import android.view.MotionEvent
 import android.view.Surface
@@ -80,6 +79,17 @@ class CameraController(
         private set
     var focusPoint by mutableStateOf<Pair<Float, Float>?>(null)
         private set
+    /** Set when the PC is connected but the camera isn't giving us frames. */
+    var problem by mutableStateOf<String?>(null)
+        private set
+
+    @Volatile private var framesSeen = 0L
+    @Volatile private var framesEncoded = 0L
+    @Volatile private var encodeErrors = 0L
+    @Volatile private var lastError: String? = null
+    private var lastSeen = 0L
+    private var noFrameSeconds = 0
+    private var rebindTries = 0
 
     private val main = Handler(Looper.getMainLooper())
     private val prefs = context.getSharedPreferences("phonecam", Context.MODE_PRIVATE)
@@ -146,8 +156,30 @@ class CameraController(
             fps = (n - lastFrames).toFloat()
             lastFrames = n
             frameSize = lastFrameSize
+            checkHealth()
             tick()
         }, 1000)
+    }
+
+    /** Every second: notice a stalled camera, retry it, and tell the PC how things are going. */
+    private fun checkHealth() {
+        val seen = framesSeen
+        noFrameSeconds = if (seen == lastSeen && camera != null) noFrameSeconds + 1 else 0
+        lastSeen = seen
+        problem = when {
+            lastError != null && encodeErrors > 0 && framesEncoded == 0L -> "Can't encode frames: $lastError"
+            noFrameSeconds >= 3 -> "Camera isn't sending frames"
+            else -> null
+        }
+        if (noFrameSeconds == 4 && rebindTries < 3) {   // stalled: restart the camera once in a while
+            rebindTries++
+            bind()
+        }
+        if (seen > 0 && noFrameSeconds == 0) rebindTries = 0
+        if (server.clientConnected) server.sendStatus(JSONObject()
+            .put("seen", seen).put("encoded", framesEncoded).put("errors", encodeErrors)
+            .put("lastError", lastError ?: "").put("problem", problem ?: "")
+            .put("size", lastFrameSize))
     }
 
     // ------------------------------------------------------------------ user actions
@@ -319,7 +351,9 @@ class CameraController(
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
             .setResolutionStrategy(ResolutionStrategy(RESOLUTIONS[resIndex].size,
                 ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
-            .setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
+            // Only 1440p/4K may use slower high-resolution sensor modes; 720p/1080p stay at full frame rate.
+            .setAllowedResolutionMode(if (resIndex >= 2) ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
+                else ResolutionSelector.PREFER_CAPTURE_RATE_OVER_HIGHER_RESOLUTION)
             .build()
 
         preview = Preview.Builder()
@@ -335,18 +369,25 @@ class CameraController(
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
             .build().also { a ->
                 a.setAnalyzer(analysisExecutor) { image ->
+                    framesSeen++
                     try {
                         if (server.clientConnected && !server.busy) {
                             lastFrameSize = "${image.width}×${image.height}"
                             val jpeg = encoder.encode(image, jpegQuality)
                             server.publish(StreamServer.Frame(jpeg, image.imageInfo.rotationDegrees, currentFront))
+                            framesEncoded++
                         }
+                    } catch (t: Throwable) {
+                        // never let one bad frame kill the stream or the app
+                        encodeErrors++
+                        lastError = t.javaClass.simpleName + ": " + (t.message ?: "")
                     } finally {
                         image.close()
                     }
                 }
             }
 
+        camera?.cameraInfo?.cameraState?.removeObservers(owner)
         try {
             p.unbindAll()
             camera = p.bindToLifecycle(owner, info.cameraSelector, preview, analysis)
@@ -361,6 +402,17 @@ class CameraController(
                 error = "Camera error: ${e2.message}"
             }
         }
+        camera?.cameraInfo?.cameraState?.observe(owner) { st ->
+            val e = st.error
+            error = when {
+                e == null -> if (error?.startsWith("Camera problem") == true) null else error
+                e.code == androidx.camera.core.CameraState.ERROR_CAMERA_IN_USE ||
+                    e.code == androidx.camera.core.CameraState.ERROR_MAX_CAMERAS_IN_USE ->
+                    "Camera problem: another app is using the camera"
+                else -> "Camera problem (code ${e.code}), retrying…"
+            }
+        }
+        noFrameSeconds = 0
         apply()
         broadcastStateSoon()
     }
@@ -394,7 +446,8 @@ class CameraController(
                 max(s.exposureNs, 1_000_000_000L / s.fps))
         } else {
             if (c.aeLock) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, s.aeLock)
-            b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(s.fps, s.fps))
+            // only ranges the camera really supports (an unsupported one can stop frames on some phones)
+            Caps.fpsRange(c, s.fps)?.let { b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         }
         Caps.ANTIBANDING[s.antibanding]?.takeIf { s.antibanding in c.antibanding }?.let {
             b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, it)

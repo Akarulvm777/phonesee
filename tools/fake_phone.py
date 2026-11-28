@@ -4,6 +4,9 @@
     python tools/fake_phone.py &           # pretend phone on 127.0.0.1:4747
     python pc/phonecam.py --no-adb         # PC app connects to it
 
+Test modes:  --stall    connect but never send camera frames (like a stuck camera)
+             --corrupt  send a broken frame every 10th frame
+
 Commands from the PC are printed and applied to the fake settings, so the
 PC's camera controls can be tested end to end.
 """
@@ -106,17 +109,28 @@ while True:
         i = 0
         frames = [frame(k) for k in range(30)] if "--fast" in sys.argv else None
         next_t = time.monotonic()
+        last_status = 0.0
         while True:
+            if time.monotonic() - last_status >= 1:          # heartbeat, like the real app
+                last_status = time.monotonic()
+                st = {"seen": 0 if "--stall" in sys.argv else i, "encoded": i, "errors": 0, "lastError": "",
+                      "problem": "Camera isn't sending frames" if "--stall" in sys.argv else ""}
+                b = json.dumps(st).encode()
+                c.sendall(b"\x03" + struct.pack(">I", len(b)) + b)
             if dirty.is_set():
                 dirty.clear()
                 c.sendall(state_msg())
             # camera runs at 30 fps; a frame is only sent when the PC has room for it
             next_t += 1 / 30
             time.sleep(max(0, next_t - time.monotonic()))
+            if "--stall" in sys.argv:
+                continue
             if not permits.acquire(blocking=False):
                 continue                     # PC busy: drop this frame (like the real app)
             captured = time.monotonic()
             j = frames[i % 30] if frames else frame(i)
+            if "--corrupt" in sys.argv and i % 10 == 5:
+                j = b"\xff\xd8 this is not a real jpeg"
             inflight.append(captured)
             c.sendall(b"\x01" + struct.pack(">IHH", len(j), rotation, 0) + j)
             i += 1

@@ -1,11 +1,15 @@
 """Modern PC window for PhoneCam (CustomTkinter)."""
 import math
+import os
+import platform
+import subprocess
 import time
+import traceback
 
 import customtkinter as ctk
 from PIL import Image
 
-from phonecam import FEED_PORT, SIZES, vcam_help
+from phonecam import FILE_LOG, SIZES, vcam_help
 
 BG = "#0d0e12"
 CARD = "#16171d"
@@ -165,6 +169,7 @@ class App(ctk.CTk):
         self._flush_job = None
         self._img_box = (0, 0, 1, 1)
         self._photo = None
+        self._blank = Image.new("RGB", (2, 2), (0, 0, 0))
 
         self._build_header()
         self._build_preview()
@@ -311,6 +316,8 @@ class App(ctk.CTk):
                       command=lambda: (self.clipboard_clear(), self.clipboard_append(url))).grid(
             row=1, column=1, padx=(8, 0), pady=(4, 0))
         out.add(obs)
+        out.add(ctk.CTkButton(out, text="Open log file (send it if something goes wrong)", fg_color=CARD2,
+                              hover_color="#2a2d38", text_color=TEXT, command=self._open_log), pady=(10, 4))
         out.finish()
 
         self._set_phone_enabled(False)
@@ -437,14 +444,32 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------------ loop
     def _tick(self):
+        try:
+            self._update()
+        except Exception:      # an error must never freeze the window
+            FILE_LOG.write("Window update error:\n" + traceback.format_exc())
+        finally:
+            self.after(33, self._tick)
+
+    def report_callback_exception(self, exc, val, tb):
+        FILE_LOG.write("Window error:\n" + "".join(traceback.format_exception(exc, val, tb)))
+
+    def _update(self):
         e = self.e
-        live = e.connected
+        live = e.receiving                     # pictures are really arriving
         self.dot.configure(text_color=LIVE if live else WAIT)
-        self.status_lbl.configure(text="Live" if live else e.status)
+        self.status_lbl.configure(text="Live" if live else ("Connected" if e.connected else "Not connected"))
         cam = e.vcam.name if e.vcam.cam else None
         self.vcam_lbl.configure(
             text=f"✓ Webcam ready: {cam}" if cam else "Webcam not available. " + vcam_help())
-        self.info_lbl.configure(text=f"{e.src_size}  ·  {e.fps_now:.0f} fps  ·  PC {e.proc_ms:.0f} ms/frame" if live else "")
+        if live:
+            self.info_lbl.configure(text=f"{e.src_size}  ·  {e.fps_now:.0f} fps  ·  PC {e.proc_ms:.0f} ms/frame")
+        elif e.connected:
+            ps = e.phone_status
+            self.info_lbl.configure(text=f"Phone camera frames: {ps.get('seen', '?')}  ·  sent: {ps.get('encoded', '?')}"
+                                         + (f"  ·  errors: {ps['errors']}" if ps.get("errors") else ""))
+        else:
+            self.info_lbl.configure(text="")
 
         if e.phone_version != self._seen_version:
             self._seen_version = e.phone_version
@@ -459,16 +484,29 @@ class App(ctk.CTk):
         with e.preview_lock:
             pv = e.preview
             e.preview = None
-        if pv is not None:
+        if pv is not None and live:
             self._show_frame(pv)
         if live:
             self.placeholder.place_forget()
         else:
+            if e.connected:
+                problem = e.phone_status.get("problem")
+                text = ("✓  Connected to the phone\n\nWaiting for the camera picture…"
+                        + (f"\n\nPhone says: {problem}" if problem else "")
+                        + "\n\nIf this stays: look at the phone screen, close other camera apps,\n"
+                          "or pick 1080p in Quality.")
+            else:
+                text = (f"📱  {e.status}\n\n"
+                        "1.  Turn on USB debugging on the phone (one time)\n"
+                        "2.  Plug the phone in and tap “Allow” on the phone\n"
+                        "3.  PhoneCam opens on the phone and the picture appears here")
+            if self.placeholder.cget("text") != text:
+                self.placeholder.configure(text=text)
             self.placeholder.place(relx=.5, rely=.45, anchor="center")
             if self._photo is not None:
-                self.preview.configure(image=None)
+                self._photo = ctk.CTkImage(light_image=self._blank, dark_image=self._blank, size=(2, 2))
+                self.preview.configure(image=self._photo)   # never image=None (Tk error on Windows)
                 self._photo = None
-        self.after(33, self._tick)
 
     def _show_frame(self, img: Image.Image):
         sf = self.preview._get_widget_scaling()  # CTkImage sizes are in logical (unscaled) units
@@ -480,6 +518,20 @@ class App(ctk.CTk):
         self.preview.configure(image=self._photo)
         self._img_box = ((self.preview.winfo_width() - w * sf) / 2, (self.preview.winfo_height() - h * sf) / 2,
                          w * sf, h * sf)
+
+    def _open_log(self):
+        path = FILE_LOG.path
+        if not path:
+            return
+        try:
+            if platform.system() == "Windows":
+                os.startfile(str(path))  # noqa: S606
+            elif platform.system() == "Darwin":
+                subprocess.Popen(["open", "-R", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path.parent)])
+        except Exception:
+            pass
 
     def _close(self):
         self.e.stop()

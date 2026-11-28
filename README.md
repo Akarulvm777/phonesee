@@ -84,6 +84,19 @@ Push a tag like `v1.0.0` to also publish them as a GitHub Release.
 * Front camera is mirrored automatically (*Mirror* setting on the PC).
 * Windows installer option "Start with Windows" keeps the camera ready whenever you plug in.
 
+## Troubleshooting
+
+| What you see | Try this |
+|---|---|
+| PC says **Connected** but no picture | Look at the phone: the status pill says what's wrong. Close other apps using the camera, pick **1080p**, or switch lens and back. |
+| Keeps disconnecting when you move the phone | Usually the cable or USB port: use the cable that came with the phone, plug straight into the PC (no hub), and avoid bending the plug. Set the phone's USB mode to **File transfer** if it keeps resetting. |
+| Nothing happens when plugging in | Check USB debugging is on and tap **Allow** on the phone. Unplug/replug once. |
+| Webcam not available | Install OBS Studio once (Windows/Mac) and restart PhoneCam. |
+
+The PC app keeps a log (button **Open log file** at the bottom of the right panel):
+Windows `%LOCALAPPDATA%\PhoneCam\phonecam.log`, macOS `~/Library/Logs/PhoneCam/phonecam.log`,
+Linux `~/.local/state/phonecam/phonecam.log`. Send it along when reporting a problem.
+
 ## Project layout
 
 ```

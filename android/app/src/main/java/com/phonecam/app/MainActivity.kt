@@ -236,7 +236,7 @@ fun CameraScreen(c: CameraController, dimmed: Boolean, onDim: (Boolean) -> Unit)
 // ====================================================================== pieces
 @Composable
 fun StatusPill(c: CameraController) {
-    val color = if (c.connected) Live else Waiting
+    val color = if (c.connected && c.problem == null) Live else Waiting
     Row(
         Modifier.clip(CircleShape).background(Glass).padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -244,8 +244,11 @@ fun StatusPill(c: CameraController) {
         Box(Modifier.size(8.dp).clip(CircleShape).background(color))
         Spacer(Modifier.width(8.dp))
         Text(
-            if (c.connected) "Live  ·  ${c.frameSize}  ·  ${c.fps.roundToInt()} fps"
-            else "Plug the USB cable into your PC",
+            when {
+                c.problem != null -> c.problem!!
+                c.connected -> "Live  ·  ${c.frameSize}  ·  ${c.fps.roundToInt()} fps"
+                else -> "Plug the USB cable into your PC"
+            },
             color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium,
         )
     }

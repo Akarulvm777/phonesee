@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -34,6 +35,42 @@ PACKAGE = "com.phonecam.app"
 SIZES = {"720p": (1280, 720), "1080p": (1920, 1080), "1440p": (2560, 1440), "4K": (3840, 2160)}
 IS_WIN = platform.system() == "Windows"
 NO_WINDOW = 0x08000000 if IS_WIN else 0  # don't flash console windows for adb on Windows
+
+
+# ===================================================================== logging
+def log_path() -> Path:
+    """Where the log file lives (users can send it when something goes wrong)."""
+    if IS_WIN:
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "PhoneCam"
+    elif platform.system() == "Darwin":
+        base = Path.home() / "Library" / "Logs" / "PhoneCam"
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "phonecam"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "phonecam.log"
+
+
+class FileLog:
+    def __init__(self):
+        self.path = None
+        self._f = None
+        try:
+            self.path = log_path()
+            if self.path.exists() and self.path.stat().st_size > 2_000_000:
+                self.path.replace(self.path.with_suffix(".old.log"))
+            self._f = open(self.path, "a", encoding="utf-8", buffering=1)
+        except OSError:
+            pass
+
+    def write(self, msg):
+        if self._f:
+            try:
+                self._f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+            except (OSError, ValueError):
+                pass
+
+
+FILE_LOG = FileLog()
 
 
 # ===================================================================== adb
@@ -235,6 +272,10 @@ class Engine:
         self.proc_ms = 0.0               # PC time per frame (decode + webcam + preview)
         self._src_wh = (0, 0)
         self._canvas = None
+        self.receiving = False           # True once camera pictures actually arrive
+        self.phone_status = {}           # heartbeat from the phone (frames seen/encoded, problems)
+        self._last_frame_t = 0.0
+        self._frame_errors = 0
         self._last_preview = 0.0
 
     # ---- control
@@ -265,6 +306,7 @@ class Engine:
 
     def _log(self, msg):
         print(msg, flush=True)
+        FILE_LOG.write(msg)
         self.log.put(msg)
 
     def _set_status(self, s):
@@ -316,8 +358,12 @@ class Engine:
                 self._stream()
             except (OSError, ConnectionError, struct.error, ValueError) as e:
                 if self.connected:
-                    self._log(f"Stream ended: {e}")
+                    self._log(f"Stream ended: {type(e).__name__}: {e}")
+            except Exception:                      # never let the connection thread die
+                self._log("Unexpected error in the stream:\n" + traceback.format_exc())
             self.connected = False
+            self.receiving = False
+            self.fps_now = 0.0
             if not self._stop.is_set():
                 if self.use_adb:
                     self._set_status("Waiting for the PhoneCam app on the phone… (open it if it's closed)")
@@ -356,7 +402,7 @@ class Engine:
     def _stream(self):
         with socket.create_connection((self.host, PHONE_PORT), timeout=3) as s:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            s.settimeout(5)
+            s.settimeout(10)   # the phone sends a heartbeat every second, so 10 s of silence = really gone
             f = s.makefile("rb", buffering=1 << 20)
             hdr = f.read(5)
             if len(hdr) < 5 or hdr[:4] != b"PCAM":
@@ -365,8 +411,12 @@ class Engine:
                 raise ConnectionError("please update the PhoneCam app on the phone")
             self._sock = s
             self.connected = True
-            self._set_status("Live")
+            self.receiving = False
+            self.phone_status = {}
+            self._log("Connected to the phone app")
+            self._set_status("Connected - waiting for the camera picture…")
             n, t0 = 0, time.monotonic()
+            self._last_frame_t = time.monotonic()
             try:
                 while not self._stop.is_set():
                     kind = f.read(1)
@@ -377,15 +427,40 @@ class Engine:
                         self.phone = json.loads(read_exact(f, length))
                         self.phone_version += 1
                         continue
+                    if kind == b"\x03":           # heartbeat / health report from the phone
+                        (length,) = struct.unpack(">I", read_exact(f, 4))
+                        st = json.loads(read_exact(f, length))
+                        if st.get("problem") and st.get("problem") != self.phone_status.get("problem"):
+                            self._log(f"Phone reports: {st['problem']} (frames seen {st.get('seen')}, "
+                                      f"sent {st.get('encoded')}, errors {st.get('errors')} {st.get('lastError')})")
+                        self.phone_status = st
+                        if time.monotonic() - self._last_frame_t > 2:
+                            self.receiving = False
+                            self.fps_now = 0.0
+                            self._set_status("Connected - phone: " + st["problem"] if st.get("problem")
+                                             else "Connected - waiting for the camera picture…")
+                        continue
                     if kind != b"\x01":
                         raise ValueError("bad message")
                     length, rotation, flags = struct.unpack(">IHH", read_exact(f, 8))
                     if length > 64 << 20:
                         raise ValueError("bad frame")
+                    jpg = read_exact(f, length)
                     t_start = time.perf_counter()
-                    self._handle(read_exact(f, length), rotation, bool(flags & 1))
+                    try:
+                        self._handle(jpg, rotation, bool(flags & 1))
+                    except Exception:
+                        self._frame_errors += 1
+                        if self._frame_errors in (1, 10, 100) or self._frame_errors % 1000 == 0:
+                            self._log(f"Frame error #{self._frame_errors}:\n" + traceback.format_exc())
+                    finally:
+                        self._ack()   # always: lets the phone send the next frame (max 2 in flight)
                     self.proc_ms = 0.9 * self.proc_ms + 0.1 * (time.perf_counter() - t_start) * 1000
-                    self._ack()   # lets the phone send the next frame (max 2 in flight -> no lag build-up)
+                    self._last_frame_t = time.monotonic()
+                    if not self.receiving:
+                        self.receiving = True
+                        self._log("Receiving camera pictures")
+                        self._set_status("Live")
                     n += 1
                     now = time.monotonic()
                     if now - t0 >= 1:

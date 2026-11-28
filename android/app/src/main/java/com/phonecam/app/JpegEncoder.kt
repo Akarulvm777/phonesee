@@ -22,7 +22,7 @@ class JpegEncoder {
         return out.toByteArray()
     }
 
-    private fun toNv21(image: ImageProxy, w: Int, h: Int, dst: ByteArray) {
+    internal fun toNv21(image: ImageProxy, w: Int, h: Int, dst: ByteArray) {
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
