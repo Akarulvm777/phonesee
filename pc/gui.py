@@ -9,7 +9,7 @@ import traceback
 import customtkinter as ctk
 from PIL import Image
 
-from phonecam import FILE_LOG, SIZES, vcam_help
+from phonecam import APP_VERSION, FILE_LOG, SIZES, vcam_help
 
 BG = "#0d0e12"
 CARD = "#16171d"
@@ -158,7 +158,7 @@ class App(ctk.CTk):
     def __init__(self, engine):
         super().__init__(fg_color=BG)
         self.e = engine
-        self.title("PhoneCam")
+        self.title(f"PhoneCam {APP_VERSION}")
         self.geometry("1280x800")
         self.minsize(980, 640)
         self.columnconfigure(0, weight=1)
@@ -186,8 +186,10 @@ class App(ctk.CTk):
         logo.grid(row=0, column=0, rowspan=2)
         logo.grid_propagate(False)
         ctk.CTkLabel(logo, text="●", text_color=BG, font=ctk.CTkFont(size=18)).place(relx=.5, rely=.5, anchor="center")
-        ctk.CTkLabel(bar, text="PhoneCam", text_color=TEXT, font=ctk.CTkFont(size=20, weight="bold")).grid(
-            row=0, column=1, sticky="w", padx=12)
+        title = ctk.CTkFrame(bar, fg_color="transparent")
+        title.grid(row=0, column=1, sticky="w", padx=12)
+        ctk.CTkLabel(title, text="PhoneCam", text_color=TEXT, font=ctk.CTkFont(size=20, weight="bold")).pack(side="left")
+        ctk.CTkLabel(title, text=f"  v{APP_VERSION}", text_color=MUTED, font=ctk.CTkFont(size=12)).pack(side="left", pady=(6, 0))
         self.device_lbl = ctk.CTkLabel(bar, text="No phone", text_color=MUTED, font=ctk.CTkFont(size=12))
         self.device_lbl.grid(row=1, column=1, sticky="w", padx=12)
 
@@ -378,7 +380,8 @@ class App(ctk.CTk):
 
     def _apply_phone_state(self, st):
         caps, s = st.get("caps", {}), st.get("settings", {})
-        self.device_lbl.configure(text=st.get("device", "Android phone"))
+        pv = st.get("appVersion")
+        self.device_lbl.configure(text=st.get("device", "Android phone") + (f"  ·  phone app v{pv}" if pv else "  ·  phone app is outdated, please update it"))
 
         lenses = st.get("lenses", [])
         if lenses:

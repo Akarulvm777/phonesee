@@ -55,7 +55,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc \
+          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc --add-data "VERSION${{ runner.os == 'Windows' && ';' || ':' }}." \
             --add-binary "platform-tools/adb.exe;." \
             --add-binary "platform-tools/AdbWinApi.dll;." \
             --add-binary "platform-tools/AdbWinUsbApi.dll;." \
@@ -65,6 +65,7 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          $env:APP_VERSION = (Get-Content VERSION).Trim()
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\PhoneCam.iss
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
@@ -73,10 +74,11 @@ jobs:
       - name: Build (macOS)
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc \
+          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc --add-data "VERSION${{ runner.os == 'Windows' && ';' || ':' }}." \
             --osx-bundle-identifier com.phonecam.pc \
             --add-binary "platform-tools/adb:." pc/phonecam.py
           mkdir -p dmg && cp -R dist/PhoneCam.app dmg/ && ln -s /Applications dmg/Applications
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(cat VERSION)" dist/PhoneCam.app/Contents/Info.plist || true
           hdiutil create -volname PhoneCam -srcfolder dmg -ov -format UDZO PhoneCam-macOS.dmg
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
@@ -85,7 +87,7 @@ jobs:
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: |
-          pyinstaller --noconfirm --onefile --name phonecam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc \
+          pyinstaller --noconfirm --onefile --name phonecam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc --add-data "VERSION${{ runner.os == 'Windows' && ';' || ':' }}." \
             --add-binary "platform-tools/adb:." pc/phonecam.py
           mkdir -p pkg/phonecam && cp dist/phonecam installer/install-linux.sh pkg/phonecam/
           tar -C pkg -czf PhoneCam-Linux.tar.gz phonecam

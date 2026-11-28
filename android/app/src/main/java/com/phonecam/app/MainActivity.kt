@@ -355,7 +355,10 @@ fun SettingsSheet(c: CameraController) {
     )
     Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
         Row(Modifier.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Camera settings", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Column {
+                Text("Camera settings", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text("PhoneCam ${BuildConfig.VERSION_NAME}", fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+            }
             Spacer(Modifier.weight(1f))
             TextButton(onClick = { c.reset() }) {
                 Icon(Icons.Rounded.RestartAlt, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Reset")

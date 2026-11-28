@@ -270,7 +270,8 @@ class CameraController(
             .put("lens", lensIndex)
             .put("resolutions", JSONArray(RESOLUTIONS.map { it.short }))
             .put("resolution", resIndex)
-            .put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL))
+            .put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL)
+            .put("appVersion", BuildConfig.VERSION_NAME))
     }
 
     private fun save() {

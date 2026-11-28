@@ -29,6 +29,19 @@ import numpy as np
 from PIL import Image
 
 APP_NAME = "PhoneCam"
+
+
+def _read_version():
+    for base in (Path(getattr(sys, "_MEIPASS", "")), Path(__file__).resolve().parent.parent,
+                 Path(__file__).resolve().parent):
+        try:
+            return (base / "VERSION").read_text().strip()
+        except OSError:
+            pass
+    return "dev"
+
+
+APP_VERSION = _read_version()
 PHONE_PORT = 4747
 FEED_PORT = 8090
 PACKAGE = "com.phonecam.app"
@@ -280,6 +293,7 @@ class Engine:
 
     # ---- control
     def start(self):
+        self._log(f"PhoneCam {APP_VERSION} starting ({platform.system()} {platform.release()})")
         try:
             self.feed = FeedServer(self.feed_port)
         except OSError as e:
@@ -582,6 +596,7 @@ def main():
     ap.add_argument("--nogui", action="store_true", help="run in the terminal only")
     ap.add_argument("--no-adb", action="store_true", help="don't use adb (connect to --host directly)")
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--version", action="version", version=f"PhoneCam {APP_VERSION}")
     args = ap.parse_args()
 
     engine = Engine(args.size, args.fps, args.mirror, args.rotate, args.device,

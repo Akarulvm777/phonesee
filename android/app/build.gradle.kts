@@ -5,6 +5,8 @@ plugins {
     id("io.github.takahirom.roborazzi")
 }
 
+val appVersion = rootProject.file("../VERSION").readText().trim()   // single version for phone + PC
+
 android {
     namespace = "com.phonecam.app"
     compileSdk = 35
@@ -13,8 +15,8 @@ android {
         applicationId = "com.phonecam.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.1"
+        versionCode = appVersion.split(".").let { (a, b, c) -> a.toInt() * 10000 + b.toInt() * 100 + c.toInt() }
+        versionName = appVersion
     }
     buildTypes {
         release {
@@ -25,7 +27,7 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
