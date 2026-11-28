@@ -212,7 +212,7 @@ class App(ctk.CTk):
         self.preview.bind("<Configure>", lambda e: None)
 
         self.placeholder = ctk.CTkLabel(
-            wrap, fg_color="#000000", text_color=MUTED, justify="center", font=ctk.CTkFont(size=15),
+            wrap, fg_color="#000000", text_color=MUTED, justify="center", font=ctk.CTkFont(size=15), wraplength=620,
             text="📱  Plug your phone into this PC with the USB cable\n\n"
                  "1.  Turn on USB debugging on the phone (one time)\n"
                  "2.  Tap “Allow” on the phone when asked\n"
@@ -318,6 +318,8 @@ class App(ctk.CTk):
                       command=lambda: (self.clipboard_clear(), self.clipboard_append(url))).grid(
             row=1, column=1, padx=(8, 0), pady=(4, 0))
         out.add(obs)
+        out.add(ctk.CTkButton(out, text="Restart USB connection", fg_color=CARD2, hover_color="#2a2d38",
+                              text_color=TEXT, command=self.e.restart_usb), pady=(10, 0))
         out.add(ctk.CTkButton(out, text="Open log file (send it if something goes wrong)", fg_color=CARD2,
                               hover_color="#2a2d38", text_color=TEXT, command=self._open_log), pady=(10, 4))
         out.finish()

@@ -116,14 +116,22 @@ class Adb:
         return r.returncode, (r.stdout + r.stderr).strip()
 
     def devices(self):
-        """-> list of (serial, state) e.g. ('R58M...', 'device'|'unauthorized')"""
-        _, out = self.run("devices")
+        """-> (list of (serial, state, details), raw output). state: device | unauthorized | offline | ..."""
+        r = subprocess.run([self.path, "devices", "-l"], capture_output=True, text=True,
+                           timeout=15, creationflags=NO_WINDOW)
         devs = []
-        for line in out.splitlines()[1:]:
+        for line in r.stdout.splitlines():
+            line = line.strip()
+            if not line or line.startswith("List of devices") or line.startswith("*"):
+                continue
             parts = line.split()
             if len(parts) >= 2:
-                devs.append((parts[0], parts[1]))
-        return devs
+                devs.append((parts[0], parts[1], " ".join(parts[2:])))
+        return devs, (r.stdout + r.stderr).strip()
+
+    def restart(self):
+        self.run("kill-server", timeout=15)
+        self.run("start-server", timeout=20)
 
 
 # ===================================================================== outputs
@@ -286,6 +294,8 @@ class Engine:
         self._src_wh = (0, 0)
         self._canvas = None
         self.receiving = False           # True once camera pictures actually arrive
+        self._last_adb_raw = None
+        self._no_phone_since = 0.0
         self.phone_status = {}           # heartbeat from the phone (frames seen/encoded, problems)
         self._last_frame_t = 0.0
         self._frame_errors = 0
@@ -294,6 +304,13 @@ class Engine:
     # ---- control
     def start(self):
         self._log(f"PhoneCam {APP_VERSION} starting ({platform.system()} {platform.release()})")
+        if self.adb:
+            try:
+                self._log(f"adb: {self.adb.path}\n" + self.adb.run("version")[1].splitlines()[0])
+            except Exception as e:
+                self._log(f"adb: {self.adb.path} (version check failed: {e})")
+        elif self.use_adb:
+            self._log("adb not found")
         try:
             self.feed = FeedServer(self.feed_port)
         except OSError as e:
@@ -305,6 +322,14 @@ class Engine:
     def stop(self):
         self._stop.set()
         self.vcam.close()
+
+    def restart_usb(self):
+        """Restart the adb server (fixes a stuck USB link) and reopen the app on the phone."""
+        if self.adb:
+            self._log("Restarting the USB connection (adb)…")
+            self._launched_for.clear()
+            self._last_adb_raw = None
+            threading.Thread(target=self.adb.restart, daemon=True).start()
 
     def set_size(self, name):
         self.size_name = name
@@ -339,18 +364,38 @@ class Engine:
                 self._set_status("adb not found - reinstall PhoneCam or install Android platform-tools")
                 return False
         try:
-            devs = self.adb.devices()
+            devs, raw = self.adb.devices()
         except Exception as e:
-            self._set_status(f"adb error: {e}")
+            self._set_status(f"USB tool (adb) error: {e}")
             return False
-        ready = [s for s, st in devs if st == "device"]
+        if raw != self._last_adb_raw:          # log every change of what adb sees (for support)
+            self._last_adb_raw = raw
+            self._log("adb devices:\n" + (raw or "(no output)"))
+        ready = [d[0] for d in devs if d[1] == "device"]
         if not ready:
-            if any(st == "unauthorized" for _, st in devs):
-                self._set_status("Phone found: tap 'Allow' on the USB debugging prompt on the phone")
+            states = {d[1] for d in devs}
+            if "unauthorized" in states:
+                self._set_status("Phone found: tap 'Allow' on the USB debugging popup on the phone "
+                                 "(if no popup: Developer options -> Revoke USB debugging authorizations, replug)")
+            elif "offline" in states:
+                self._set_status("Phone found but the USB link is offline - reconnecting… (unplug/replug if it stays)")
+                self.adb.run("reconnect", "offline", timeout=15)
+            elif "no" in states or "permissions" in raw:
+                self._set_status("Phone found but no permission to use it (Linux: add a udev rule for the phone)")
+            elif devs:
+                self._set_status(f"Phone found in '{devs[0][1]}' mode - restart the phone normally")
             else:
-                self._set_status("Plug in your phone with the USB cable (USB debugging on)")
+                if not self._no_phone_since:
+                    self._no_phone_since = time.monotonic()
+                waited = time.monotonic() - self._no_phone_since
+                if waited < 8:
+                    self._set_status("Plug in your phone with the USB cable (USB debugging on)")
+                else:
+                    self._set_status("No phone found over USB. Check on the phone: USB debugging ON, "
+                                     "Samsung 'Auto Blocker' OFF, USB mode 'File transfer', and use a data cable")
                 self._launched_for.clear()
             return False
+        self._no_phone_since = 0.0
         serial = ready[0]
         code, out = self.adb.run("-s", serial, "forward", f"tcp:{PHONE_PORT}", f"tcp:{PHONE_PORT}")
         if code != 0:

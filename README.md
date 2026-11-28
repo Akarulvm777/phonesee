@@ -90,7 +90,7 @@ Push a tag like `v1.0.0` to also publish them as a GitHub Release.
 |---|---|
 | PC says **Connected** but no picture | Look at the phone: the status pill says what's wrong. Close other apps using the camera, pick **1080p**, or switch lens and back. |
 | Keeps disconnecting when you move the phone | Usually the cable or USB port: use the cable that came with the phone, plug straight into the PC (no hub), and avoid bending the plug. Set the phone's USB mode to **File transfer** if it keeps resetting. |
-| Nothing happens when plugging in | Check USB debugging is on and tap **Allow** on the phone. Unplug/replug once. |
+| Nothing happens when plugging in / "No phone found over USB" | Check **USB debugging** is still on (phones sometimes turn it off), Samsung: turn **Auto Blocker** off, set USB mode to **File transfer**, use a data cable. Then Developer options → **Revoke USB debugging authorizations**, replug and tap **Allow**. The **Restart USB connection** button in the PC app can also help. |
 | Webcam not available | Install OBS Studio once (Windows/Mac) and restart PhoneCam. |
 
 The PC app keeps a log (button **Open log file** at the bottom of the right panel):
