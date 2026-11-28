@@ -38,4 +38,18 @@ class ScreenshotTest {
         rule.setContent { PhoneCamTheme { androidx.compose.material3.Surface(Modifier.fillMaxSize()) { SettingsSheet(c) } } }
         rule.onRoot().captureRoboImage("build/screens/phone-settings.png")
     }
+
+    @Test fun wifi() {
+        val c = controller()
+        c.debugFill(); c.debugWifi()
+        rule.setContent { PhoneCamTheme { androidx.compose.material3.Surface(Modifier.fillMaxSize()) { WifiSheet(c) } } }
+        rule.onRoot().captureRoboImage("build/screens/phone-wifi.png")
+    }
+
+    @Test fun mainWaitingWifi() {
+        val c = controller()
+        c.debugFill(); c.debugWifi()
+        rule.setContent { PhoneCamTheme { CameraScreen(c, false) {} } }
+        rule.onRoot().captureRoboImage("build/screens/phone-main-wifi.png")
+    }
 }

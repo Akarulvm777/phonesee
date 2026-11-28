@@ -34,6 +34,15 @@ for the phone camera, and every camera setting can be changed from either the ph
                                                               └─► http://127.0.0.1:8090/video  → OBS Media Source
 ```
 
+## USB cable or Wi-Fi
+
+* **USB cable** (best picture, least delay) is used automatically whenever the phone is plugged in and USB debugging works.
+* **Wi-Fi with a code:** on the phone tap the **Wi-Fi** button and switch it on. It shows a 6-digit code.
+  Type the code in **Connection** in the PC app and click **Connect**. The PC finds the phone on your network
+  (same Wi-Fi needed) and reconnects by itself next time. Without the code, nobody else on the network can connect.
+  If the phone isn't found (some networks block searching), also type the phone address shown under the code.
+* Plugging the cable in while on Wi-Fi switches to the cable; unplugging falls back to Wi-Fi.
+
 ## Install
 
 | Where   | File                           | How |

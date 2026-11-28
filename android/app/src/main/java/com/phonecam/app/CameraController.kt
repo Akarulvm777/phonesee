@@ -105,16 +105,71 @@ class CameraController(
     @Volatile private var lastFrameSize = ""
     private var lastFrames = 0L
 
+    // ---- Wi-Fi connection (alternative to the USB cable)
+    var wifiMode by mutableStateOf(false)
+        private set
+    var pairCode by mutableStateOf("")
+        private set
+    var wifiAddress by mutableStateOf<String?>(null)
+        private set
+    var viaWifi by mutableStateOf(false)
+        private set
+    var wrongCodeAt by mutableStateOf(0L)
+        private set
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
+    private var ticks = 0
+
     init {
         prefs.getString("settings", null)?.let {
             try { settings = CamSettings().merge(JSONObject(it)).copy(torch = false, zoom = 1f) } catch (_: Exception) {}
         }
         resIndex = prefs.getInt("res", 1).coerceIn(0, RESOLUTIONS.lastIndex)
-        server.onClientChanged = { c -> main.post { connected = c; if (c) broadcastState() } }
+        pairCode = prefs.getString("pairCode", null) ?: newPairCode()
+        server.pairCode = pairCode
+        server.deviceName = android.os.Build.MANUFACTURER.replaceFirstChar { it.uppercase() } + " " + android.os.Build.MODEL
+        server.onClientChanged = { c -> main.post { connected = c; viaWifi = c && server.clientIsWifi; if (c) broadcastState() } }
         server.onCommand = { cmd -> main.post { handleCommand(cmd) } }
+        server.onWrongCode = { main.post { wrongCodeAt = System.currentTimeMillis() } }
         server.start()
+        if (prefs.getBoolean("wifi", false)) enableWifi(true)
         tick()
     }
+
+    // ------------------------------------------------------------------ Wi-Fi
+    private fun newPairCode(): String {
+        val code = (java.security.SecureRandom().nextInt(900_000) + 100_000).toString()
+        prefs.edit().putString("pairCode", code).apply()
+        return code
+    }
+
+    fun enableWifi(on: Boolean) {
+        wifiMode = on
+        prefs.edit().putBoolean("wifi", on).apply()
+        server.setWifi(on)
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+        if (on) {
+            // without this many phones ignore the PC's "where are you?" broadcast
+            if (multicastLock == null) multicastLock = wm.createMulticastLock("phonecam").apply { setReferenceCounted(false) }
+            multicastLock?.acquire()
+        } else {
+            multicastLock?.release()
+        }
+        wifiAddress = localWifiAddress()
+    }
+
+    /** New code: PCs that knew the old one can no longer connect. */
+    fun regenerateCode() {
+        pairCode = newPairCode()
+        server.pairCode = pairCode
+    }
+
+    private fun localWifiAddress(): String? = try {
+        java.net.NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+            .sortedBy { if (it.name.startsWith("wlan")) 0 else 1 }
+            .flatMap { it.inetAddresses.toList() }
+            .firstOrNull { it is java.net.Inet4Address && it.isSiteLocalAddress }?.hostAddress
+    } catch (_: Exception) { null }
 
     // ------------------------------------------------------------------ lifecycle
     fun start() {
@@ -145,7 +200,12 @@ class CameraController(
         lensIndex = 1
     }
 
+    internal fun debugWifi() {
+        wifiMode = true; pairCode = "482913"; wifiAddress = "192.168.1.42"; connected = false
+    }
+
     fun release() {
+        multicastLock?.release()
         server.stop()
         analysisExecutor.shutdown()
     }
@@ -156,6 +216,8 @@ class CameraController(
             fps = (n - lastFrames).toFloat()
             lastFrames = n
             frameSize = lastFrameSize
+            ticks++
+            if (wifiMode && (ticks % 5 == 0 || wifiAddress == null)) wifiAddress = localWifiAddress()
             checkHealth()
             tick()
         }, 1000)
@@ -271,7 +333,8 @@ class CameraController(
             .put("resolutions", JSONArray(RESOLUTIONS.map { it.short }))
             .put("resolution", resIndex)
             .put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL)
-            .put("appVersion", BuildConfig.VERSION_NAME))
+            .put("appVersion", BuildConfig.VERSION_NAME)
+            .put("link", if (server.clientIsWifi) "wifi" else "usb"))
     }
 
     private fun save() {

@@ -248,6 +248,31 @@ class App(ctk.CTk):
             s.pack(fill="x", pady=(0, 12))
             return s
 
+        # Connection: cable (automatic) or Wi-Fi with the phone's code
+        conn = section("Connection", "🔌")
+        self.link_lbl = conn.add(ctk.CTkLabel(conn, text="", text_color=TEXT, anchor="w",
+                                              font=ctk.CTkFont(weight="bold")))
+        conn.add(ctk.CTkLabel(conn, text="USB cable is used automatically (best picture, least delay). "
+                                         "No cable? On the phone tap the Wi-Fi button and type its code here:",
+                              text_color=MUTED, font=ctk.CTkFont(size=11), anchor="w", justify="left",
+                              wraplength=310))
+        row = ctk.CTkFrame(conn, fg_color="transparent")
+        row.columnconfigure(0, weight=1)
+        self.code_entry = ctk.CTkEntry(row, placeholder_text="Wi-Fi code (6 digits)", fg_color=CARD2, border_width=0,
+                                       text_color=TEXT, font=ctk.CTkFont(size=16, weight="bold"), height=38)
+        self.code_entry.grid(row=0, column=0, sticky="ew")
+        self.code_entry.bind("<Return>", lambda e: self._connect_wifi())
+        ctk.CTkButton(row, text="Connect", width=90, height=38, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      text_color=BG, command=self._connect_wifi).grid(row=0, column=1, padx=(8, 0))
+        conn.add(row)
+        self.ip_entry = conn.add(ctk.CTkEntry(conn, placeholder_text="Phone address (optional, e.g. 192.168.1.42)",
+                                              fg_color=CARD2, border_width=0, text_color=TEXT, height=30))
+        self.wifi_lbl = conn.add(ctk.CTkLabel(conn, text="", text_color=MUTED, font=ctk.CTkFont(size=11),
+                                              anchor="w", justify="left", wraplength=310))
+        self.forget_btn = conn.add(ctk.CTkButton(conn, text="Forget Wi-Fi phone", fg_color=CARD2, hover_color="#2a2d38",
+                                                 text_color=TEXT, height=28, command=self.e.forget_wifi))
+        conn.finish()
+
         # Camera
         cam = section("Camera", "📷")
         self.lens = cam.add(MenuRow(cam, "Lens", lambda v: self._send_now(
@@ -335,6 +360,28 @@ class App(ctk.CTk):
         out.finish()
 
         self._set_phone_enabled(False)
+
+    def _connect_wifi(self):
+        ip = self.ip_entry.get().strip() or None
+        if self.e.pair_wifi(self.code_entry.get(), ip):
+            self.code_entry.delete(0, "end")
+
+    def _update_connection_card(self):
+        e = self.e
+        if e.connected and e.link == "wifi":
+            link = f"● Connected over Wi-Fi ({e.wifi_ip})"
+        elif e.connected:
+            link = "● Connected by USB cable"
+        elif e.wifi_code and not e.wifi_wrong:
+            link = f"Wi-Fi code {e.wifi_code[:3]} {e.wifi_code[3:]} saved - waiting for the phone"
+        else:
+            link = "Not connected"
+        if self.link_lbl.cget("text") != link:
+            self.link_lbl.configure(text=link, text_color=LIVE if e.connected else TEXT)
+        note = e.wifi_note if (e.wifi_code or e.wifi_wrong or e.wifi_note) and not (e.connected and e.link == "usb") else ""
+        if self.wifi_lbl.cget("text") != note:
+            self.wifi_lbl.configure(text=note, text_color=WAIT if e.wifi_wrong else MUTED)
+        show(self.forget_btn, bool(e.wifi_code))
 
     # ------------------------------------------------------------------ sending
     def _set(self, **kv):
@@ -513,6 +560,7 @@ class App(ctk.CTk):
     def _update(self):
         e = self.e
         self._update_banner()
+        self._update_connection_card()
         live = e.receiving                     # pictures are really arriving
         self.dot.configure(text_color=LIVE if live else WAIT)
         self.status_lbl.configure(text="Live" if live else ("Connected" if e.connected else "Not connected"))
@@ -520,7 +568,8 @@ class App(ctk.CTk):
         self.vcam_lbl.configure(
             text=f"✓ Webcam ready: {cam}" if cam else "Webcam not available. " + vcam_help())
         if live:
-            self.info_lbl.configure(text=f"{e.src_size}  ·  {e.fps_now:.0f} fps  ·  PC {e.proc_ms:.0f} ms/frame")
+            via = "Wi-Fi" if e.link == "wifi" else "USB"
+            self.info_lbl.configure(text=f"via {via}  ·  {e.src_size}  ·  {e.fps_now:.0f} fps  ·  PC {e.proc_ms:.0f} ms/frame")
         elif e.connected:
             ps = e.phone_status
             self.info_lbl.configure(text=f"Phone camera frames: {ps.get('seen', '?')}  ·  sent: {ps.get('encoded', '?')}"
@@ -554,9 +603,9 @@ class App(ctk.CTk):
                           "or pick 1080p in Quality.")
             else:
                 text = (f"📱  {e.status}\n\n"
-                        "1.  Turn on USB debugging on the phone (one time)\n"
-                        "2.  Plug the phone in and tap “Allow” on the phone\n"
-                        "3.  PhoneCam opens on the phone and the picture appears here")
+                        "Cable:  turn on USB debugging on the phone, plug it in and tap “Allow”.\n\n"
+                        "No cable / USB not working?  On the phone open PhoneCam, tap the Wi-Fi button,\n"
+                        "and type the code it shows in “Connection” on the right.")
             if self.placeholder.cget("text") != text:
                 self.placeholder.configure(text=text)
             self.placeholder.place(relx=.5, rely=.45, anchor="center")

@@ -6,6 +6,8 @@
 
 Test modes:  --stall    connect but never send camera frames (like a stuck camera)
              --corrupt  send a broken frame every 10th frame
+             --code 123456   Wi-Fi mode: answer discovery on UDP 4748 and require this code
+                             (a PC that sends nothing within 0.5 s is treated as USB)
 
 Commands from the PC are printed and applied to the fake settings, so the
 PC's camera controls can be tested end to end.
@@ -92,6 +94,22 @@ def handle_commands(c):
         dirty.set()
 
 
+CODE = sys.argv[sys.argv.index("--code") + 1] if "--code" in sys.argv else None
+
+
+def discovery():
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    u.bind(("0.0.0.0", 4748))
+    while True:
+        data, addr = u.recvfrom(256)
+        if data.startswith(b"PHONECAM?"):
+            u.sendto(json.dumps({"phonecam": 1, "name": "Fake Phone", "port": PORT}).encode(), addr)
+
+
+if CODE:
+    threading.Thread(target=discovery, daemon=True).start()
+
 srv = socket.socket()
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", PORT))
@@ -99,6 +117,26 @@ srv.listen(1)
 print("fake phone listening", flush=True)
 while True:
     c, _ = srv.accept()
+    if CODE:
+        c.settimeout(0.5)
+        try:
+            first = c.recv(256)
+        except socket.timeout:
+            first = b""
+        c.settimeout(None)
+        if first:
+            try:
+                ok = json.loads(first.split(b"\n")[0]).get("pair") == CODE
+            except ValueError:
+                ok = False
+            if not ok:
+                print("PC sent a WRONG code", flush=True)
+                c.sendall(b"PCAM\xee")
+                c.close()
+                continue
+            print("PC paired over Wi-Fi", flush=True)
+        else:
+            print("PC connected without code (USB)", flush=True)
     print("PC connected", flush=True)
     threading.Thread(target=reader, args=(c,), daemon=True).start()
     try:

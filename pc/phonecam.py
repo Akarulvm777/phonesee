@@ -87,6 +87,86 @@ class FileLog:
 FILE_LOG = FileLog()
 
 
+def _config_path():
+    try:
+        return log_path().parent / "settings.json"
+    except OSError:
+        return None
+
+
+def load_config():
+    p = _config_path()
+    try:
+        return json.loads(p.read_text()) if p and p.exists() else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    p = _config_path()
+    if p:
+        try:
+            p.write_text(json.dumps(cfg, indent=2))
+        except OSError:
+            pass
+
+
+class WrongCode(Exception):
+    pass
+
+
+DISCOVERY_PORT = 4748
+
+
+def local_ipv4s():
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    try:
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.connect(("10.255.255.255", 1))
+        ips.add(u.getsockname()[0])
+        u.close()
+    except OSError:
+        pass
+    return {ip for ip in ips if not ip.startswith("127.")}
+
+
+def discover_phones(timeout=1.5):
+    """Ask the local network 'PHONECAM?' and collect replies -> [(ip, name)]."""
+    targets = {"255.255.255.255"} | {ip.rsplit(".", 1)[0] + ".255" for ip in local_ipv4s()}
+    targets |= {t for t in os.environ.get("PHONECAM_DISCOVER_EXTRA", "").split(",") if t}
+    found = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.bind(("0.0.0.0", 0))
+        s.settimeout(0.25)
+        end = time.monotonic() + timeout
+        next_send = 0.0
+        while time.monotonic() < end:
+            if time.monotonic() >= next_send:          # repeat: Wi-Fi drops broadcast packets often
+                next_send = time.monotonic() + 0.5
+                for t in targets:
+                    try:
+                        s.sendto(b"PHONECAM?", (t, DISCOVERY_PORT))
+                    except OSError:
+                        pass
+            try:
+                data, (ip, _) = s.recvfrom(1024)
+                info = json.loads(data)
+                if info.get("phonecam") == 1:
+                    found[ip] = info.get("name", "phone")
+            except (socket.timeout, ValueError, OSError):
+                pass
+    finally:
+        s.close()
+    return list(found.items())
+
+
 # ===================================================================== adb
 def find_adb():
     exe = "adb.exe" if IS_WIN else "adb"
@@ -316,6 +396,15 @@ class Engine:
         self._last_adb_raw = None
         self._no_phone_since = 0.0
         self._apk_checked = set()
+        cfg = load_config()
+        self.wifi_code = cfg.get("wifi_code")    # 6-digit code shown on the phone
+        self.wifi_ip = cfg.get("wifi_ip")        # last address the phone had
+        self.wifi_note = ""                      # Wi-Fi status for the window
+        self.wifi_wrong = False
+        self.link = None                         # "usb" | "wifi" while connected
+        self.usb_status = ""
+        self._wifi_fails = 0
+        self._ever_connected = False
         self.phone_status = {}           # heartbeat from the phone (frames seen/encoded, problems)
         self._last_frame_t = 0.0
         self._frame_errors = 0
@@ -381,12 +470,12 @@ class Engine:
         if not self.adb:
             self.adb = Adb(find_adb()) if find_adb() else None
             if not self.adb:
-                self._set_status("adb not found - reinstall PhoneCam or install Android platform-tools")
+                self._usb_msg("adb not found - reinstall PhoneCam or install Android platform-tools")
                 return False
         try:
             devs, raw = self.adb.devices()
         except Exception as e:
-            self._set_status(f"USB tool (adb) error: {e}")
+            self._usb_msg(f"USB tool (adb) error: {e}")
             return False
         if raw != self._last_adb_raw:          # log every change of what adb sees (for support)
             self._last_adb_raw = raw
@@ -395,23 +484,23 @@ class Engine:
         if not ready:
             states = {d[1] for d in devs}
             if "unauthorized" in states:
-                self._set_status("Phone found: tap 'Allow' on the USB debugging popup on the phone "
+                self._usb_msg("Phone found: tap 'Allow' on the USB debugging popup on the phone "
                                  "(if no popup: Developer options -> Revoke USB debugging authorizations, replug)")
             elif "offline" in states:
-                self._set_status("Phone found but the USB link is offline - reconnecting… (unplug/replug if it stays)")
+                self._usb_msg("Phone found but the USB link is offline - reconnecting… (unplug/replug if it stays)")
                 self.adb.run("reconnect", "offline", timeout=15)
             elif "no" in states or "permissions" in raw:
-                self._set_status("Phone found but no permission to use it (Linux: add a udev rule for the phone)")
+                self._usb_msg("Phone found but no permission to use it (Linux: add a udev rule for the phone)")
             elif devs:
-                self._set_status(f"Phone found in '{devs[0][1]}' mode - restart the phone normally")
+                self._usb_msg(f"Phone found in '{devs[0][1]}' mode - restart the phone normally")
             else:
                 if not self._no_phone_since:
                     self._no_phone_since = time.monotonic()
                 waited = time.monotonic() - self._no_phone_since
                 if waited < 8:
-                    self._set_status("Plug in your phone with the USB cable (USB debugging on)")
+                    self._usb_msg("Plug in your phone with the USB cable (USB debugging on)")
                 else:
-                    self._set_status("No phone found over USB. Check on the phone: USB debugging ON, "
+                    self._usb_msg("No phone found over USB. Check on the phone: USB debugging ON, "
                                      "Samsung 'Auto Blocker' OFF, USB mode 'File transfer', and use a data cable")
                 self._launched_for.clear()
             return False
@@ -425,14 +514,66 @@ class Engine:
                 self._log("Phone app install/update failed:\n" + traceback.format_exc())
         code, out = self.adb.run("-s", serial, "forward", f"tcp:{PHONE_PORT}", f"tcp:{PHONE_PORT}")
         if code != 0:
-            self._set_status(f"adb forward failed: {out}")
+            self._usb_msg(f"adb forward failed: {out}")
             return False
         if serial not in self._launched_for:
             self._launched_for.add(serial)
-            self._set_status("Phone connected - opening PhoneCam on the phone…")
+            self._usb_msg("Phone connected - opening PhoneCam on the phone…")
             self.adb.run("-s", serial, "shell", "am", "start", "-n", f"{PACKAGE}/.MainActivity")
             time.sleep(1.5)
         return True
+
+    def _usb_msg(self, msg):
+        """USB status; shown as the main status only when Wi-Fi isn't set up."""
+        self.usb_status = msg
+        if not self.wifi_code:
+            self._set_status(msg)
+
+    # ---- Wi-Fi
+    def pair_wifi(self, code, ip=None):
+        code = "".join(ch for ch in str(code) if ch.isdigit())
+        if len(code) != 6:
+            self.wifi_note = "The code has 6 digits - look at the Wi-Fi panel on the phone"
+            return False
+        self.wifi_code, self.wifi_wrong, self._wifi_fails = code, False, 0
+        if ip:
+            self.wifi_ip = ip.strip()
+        self.wifi_note = "Looking for the phone on Wi-Fi…"
+        self._save_wifi()
+        self._log(f"Wi-Fi code entered{' with address ' + ip if ip else ''}")
+        return True
+
+    def forget_wifi(self):
+        self.wifi_code = self.wifi_ip = None
+        self.wifi_note = ""
+        self._save_wifi()
+        if self.link == "wifi" and self._sock:
+            hard_close(self._sock)
+
+    def _save_wifi(self):
+        cfg = load_config()
+        cfg["wifi_code"], cfg["wifi_ip"] = self.wifi_code, self.wifi_ip
+        save_config(cfg)
+
+    def _wifi_candidates(self):
+        """Addresses to try for the Wi-Fi phone: the saved one first, otherwise everything discovery finds."""
+        if self.wifi_ip and self._wifi_fails < 2:
+            return [self.wifi_ip]
+        self.wifi_note = "Looking for the phone on Wi-Fi…"
+        self._set_status("Looking for the phone on Wi-Fi… (on the phone: open PhoneCam, tap the Wi-Fi button)")
+        phones = discover_phones()
+        if not phones:
+            self.wifi_note = ("Phone not found on Wi-Fi. Check: PhoneCam open on the phone, Wi-Fi switch ON there, "
+                              "same Wi-Fi network as this PC. You can also type the phone address shown under the code.")
+            self._set_status("Phone not found on Wi-Fi - retrying…")
+            return []
+        self._log(f"Found on Wi-Fi: {', '.join(f'{n} ({i})' for i, n in phones)}")
+        ips = [ip for ip, _ in phones]
+        if self.wifi_ip in ips:                       # last working address first
+            ips.remove(self.wifi_ip)
+            ips.insert(0, self.wifi_ip)
+        self._wifi_fails = 0
+        return ips
 
     def _ensure_phone_app(self, serial):
         """Install PhoneCam on the phone, or update it, from the copy bundled in this PC app."""
@@ -467,25 +608,73 @@ class Engine:
 
     def _loop(self):
         while not self._stop.is_set():
-            if not self._prepare_usb():
+            usb = self.use_adb and self._prepare_usb()
+            if usb:                                   # cable: best picture, least delay
+                self._session("127.0.0.1", None, "usb")
+            elif self.wifi_code and not self.wifi_wrong:
+                cands = self._wifi_candidates()
+                if not cands:
+                    time.sleep(2)
+                    continue
+                for ip in cands:
+                    if self._session(ip, self.wifi_code, "wifi") or self.wifi_wrong or self._stop.is_set():
+                        break
+                else:
+                    self._wifi_fails = 2              # none answered: search the network again next time
+                    self.wifi_note = "Can't reach the phone on Wi-Fi - searching again…"
+            elif not self.use_adb:                    # developer mode: --no-adb --host
+                self._session(self.host, None, "usb")
+            else:
                 time.sleep(1.5)
+
+    def _session(self, host, code, link):
+        """One connection to the phone. Returns True if it connected at all."""
+        was_connected = False
+        try:
+            self._stream(host, code, link)
+        except WrongCode:
+            self.wifi_wrong = True
+            self.wifi_note = "Wrong code. Type the code shown on the phone again."
+            self._set_status("Wrong Wi-Fi code - type the code shown on the phone")
+            self._log("Phone refused the Wi-Fi code")
+        except (OSError, ConnectionError, struct.error, ValueError) as e:
+            if self.connected:
+                self._log(f"Stream ended: {type(e).__name__}: {e}")
+            elif link == "wifi":
+                self._wifi_fails += 1
+                self._log(f"Wi-Fi: no answer from {host} ({type(e).__name__})")
+        except Exception:                          # never let the connection thread die
+            self._log("Unexpected error in the stream:\n" + traceback.format_exc())
+        was_connected = self._ever_connected
+        self._ever_connected = False
+        self.connected = False
+        self.receiving = False
+        self.link = None
+        self.fps_now = 0.0
+        if not self._stop.is_set():
+            if link == "wifi" and not self.wifi_wrong:
+                self._set_status("Wi-Fi: reconnecting to the phone…")
+            elif link == "usb" and self.use_adb:
+                self._set_status("Waiting for the PhoneCam app on the phone… (open it if it's closed)")
+            elif not self.use_adb:
+                self._set_status(f"Waiting for stream on {host}:{PHONE_PORT}…")
+            if was_connected or link != "wifi":
+                time.sleep(1)
+        return was_connected
+
+    def _watch_for_cable(self, sock, done):
+        """While on Wi-Fi: if the phone gets plugged in (and USB works), switch to the cable."""
+        while not done.wait(4):
+            if not self.adb:
                 continue
             try:
-                self._stream()
-            except (OSError, ConnectionError, struct.error, ValueError) as e:
-                if self.connected:
-                    self._log(f"Stream ended: {type(e).__name__}: {e}")
-            except Exception:                      # never let the connection thread die
-                self._log("Unexpected error in the stream:\n" + traceback.format_exc())
-            self.connected = False
-            self.receiving = False
-            self.fps_now = 0.0
-            if not self._stop.is_set():
-                if self.use_adb:
-                    self._set_status("Waiting for the PhoneCam app on the phone… (open it if it's closed)")
-                else:
-                    self._set_status(f"Waiting for stream on {self.host}:{PHONE_PORT}…")
-                time.sleep(1)
+                devs, _ = self.adb.devices()
+            except Exception:
+                continue
+            if any(d[1] == "device" for d in devs):
+                self._log("USB cable detected - switching from Wi-Fi to the cable")
+                hard_close(sock)
+                return
 
     # ---- commands to the phone
     def send(self, cmd: dict):
@@ -515,21 +704,37 @@ class Engine:
         u, v = display_to_raw(x, y, self._last_rot, self._last_mirror)
         self.send({"tap": [round(u, 4), round(v, 4)]})
 
-    def _stream(self):
-        with socket.create_connection((self.host, PHONE_PORT), timeout=3) as s:
+    def _stream(self, host=None, code=None, link="usb"):
+        host = host or self.host
+        with socket.create_connection((host, PHONE_PORT), timeout=4 if code else 3) as s:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s.settimeout(10)   # the phone sends a heartbeat every second, so 10 s of silence = really gone
+            if code:
+                s.sendall(json.dumps({"pair": code}).encode() + b"\n")
             f = s.makefile("rb", buffering=1 << 20)
             hdr = f.read(5)
             if len(hdr) < 5 or hdr[:4] != b"PCAM":
                 raise ConnectionError("phone app not ready")
+            if hdr[4] == 0xEE:
+                raise WrongCode()
             if hdr[4] != 2:
                 raise ConnectionError("please update the PhoneCam app on the phone")
             self._sock = s
+            self.link = link
+            self._ever_connected = True
+            done = threading.Event()
+            if link == "wifi":
+                self._wifi_fails = 0
+                self.wifi_note = f"Connected over Wi-Fi ({host})"
+                if host != self.wifi_ip:
+                    self.wifi_ip = host
+                self._save_wifi()
+                if self.use_adb:
+                    threading.Thread(target=self._watch_for_cable, args=(s, done), daemon=True).start()
             self.connected = True
             self.receiving = False
             self.phone_status = {}
-            self._log("Connected to the phone app")
+            self._log(f"Connected to the phone app via {'Wi-Fi ' + host if link == 'wifi' else 'USB'}")
             self._set_status("Connected - waiting for the camera picture…")
             n, t0 = 0, time.monotonic()
             self._last_frame_t = time.monotonic()
@@ -583,6 +788,7 @@ class Engine:
                         self.fps_now = n / (now - t0)
                         n, t0 = 0, now
             finally:
+                done.set()
                 self._sock = None
                 self.phone = None
                 self.phone_version += 1
@@ -652,6 +858,18 @@ def fit(img, w, h, canvas):
     x, y = (w - nw) // 2, (h - nh) // 2
     canvas[y:y + nh, x:x + nw] = resized
     return canvas
+
+
+def hard_close(sock):
+    """Really end a connection that another thread is reading (plain close() isn't enough with makefile())."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
 
 
 def read_exact(f, n):

@@ -147,6 +147,7 @@ fun PermissionScreen(onRequest: () -> Unit) {
 @Composable
 fun CameraScreen(c: CameraController, dimmed: Boolean, onDim: (Boolean) -> Unit) {
     var showSettings by remember { mutableStateOf(false) }
+    var showWifi by remember { mutableStateOf(false) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
 
     Box(Modifier.fillMaxSize().background(Color.Black).onSizeChanged { boxSize = it }) {
@@ -173,6 +174,8 @@ fun CameraScreen(c: CameraController, dimmed: Boolean, onDim: (Boolean) -> Unit)
         ) {
             StatusPill(c)
             Spacer(Modifier.weight(1f))
+            RoundIcon(Icons.Rounded.Wifi, "Connect over Wi-Fi", active = c.wifiMode) { showWifi = true }
+            Spacer(Modifier.width(8.dp))
             RoundIcon(Icons.Rounded.DarkMode, "Dim screen") { onDim(true) }
         }
 
@@ -224,6 +227,13 @@ fun CameraScreen(c: CameraController, dimmed: Boolean, onDim: (Boolean) -> Unit)
         }
     }
 
+    if (showWifi) {
+        ModalBottomSheet(
+            onDismissRequest = { showWifi = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) { WifiSheet(c) }
+    }
+
     if (showSettings) {
         ModalBottomSheet(
             onDismissRequest = { showSettings = false },
@@ -246,7 +256,8 @@ fun StatusPill(c: CameraController) {
         Text(
             when {
                 c.problem != null -> c.problem!!
-                c.connected -> "Live  ·  ${c.frameSize}  ·  ${c.fps.roundToInt()} fps"
+                c.connected -> "Live via ${if (c.viaWifi) "Wi-Fi" else "USB"}  ·  ${c.frameSize}  ·  ${c.fps.roundToInt()} fps"
+                c.wifiMode -> "Wi-Fi code ${c.pairCode.chunked(3).joinToString(" ")}  ·  or plug in USB"
                 else -> "Plug the USB cable into your PC"
             },
             color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium,
@@ -340,6 +351,40 @@ fun QuickBrightness(c: CameraController) {
         )
         Text(evText(c.settings.ev, caps.evStep), color = Color.White, fontSize = 12.sp,
             modifier = Modifier.width(64.dp), maxLines = 1)
+    }
+}
+
+// ====================================================================== Wi-Fi sheet
+@Composable
+fun WifiSheet(c: CameraController) {
+    val recentWrong = System.currentTimeMillis() - c.wrongCodeAt < 15_000
+    Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("Connect over Wi-Fi", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Hint("No cable needed. The USB cable still gives the best picture and the least delay, and is used automatically when plugged in.")
+        SwitchRow("Allow Wi-Fi connection", "Phone and PC must be on the same Wi-Fi", c.wifiMode) { c.enableWifi(it) }
+        if (c.wifiMode) {
+            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Type this code in PhoneCam on the PC", color = MaterialTheme.colorScheme.secondary, fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Text(c.pairCode.chunked(3).joinToString("  "), fontSize = 44.sp, fontWeight = FontWeight.Bold,
+                        color = Accent, letterSpacing = 4.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Text(c.wifiAddress?.let { "Phone address: $it" } ?: "Not on Wi-Fi - connect the phone to Wi-Fi",
+                        color = if (c.wifiAddress == null) Waiting else MaterialTheme.colorScheme.secondary, fontSize = 13.sp)
+                }
+            }
+            if (recentWrong) Text("A PC just tried a wrong code.", color = Waiting, fontSize = 13.sp)
+            if (c.connected) Text(if (c.viaWifi) "● Connected over Wi-Fi" else "● Connected over USB",
+                color = Live, fontWeight = FontWeight.Medium)
+            TextButton(onClick = { c.regenerateCode() }) {
+                Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("New code")
+            }
+            Hint("Tip: 5 GHz Wi-Fi works best. If it's choppy, pick 720p.")
+        }
+        Spacer(Modifier.height(8.dp))
     }
 }
 
