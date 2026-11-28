@@ -9,6 +9,7 @@ phone, forwards the stream through the cable and publishes it as:
 """
 import argparse
 import io
+import json
 import os
 import platform
 import queue
@@ -22,8 +23,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 APP_NAME = "PhoneCam"
 PHONE_PORT = 4747
@@ -104,7 +106,7 @@ class VirtualCam:
         last = None
         for a in attempts:
             try:
-                self.cam = pyvirtualcam.Camera(w, h, self.fps, fmt=pyvirtualcam.PixelFormat.RGB, **a)
+                self.cam = pyvirtualcam.Camera(w, h, self.fps, fmt=pyvirtualcam.PixelFormat.BGR, **a)
                 self.name = self.cam.device
                 self.error = None
                 return
@@ -148,6 +150,7 @@ class FeedServer:
         self.port = port
         self.cond = threading.Condition()
         self.jpeg = None
+        self.viewers = 0
         feed = self
 
         class H(BaseHTTPRequestHandler):
@@ -160,6 +163,7 @@ class FeedServer:
                     self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                     self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
+                    feed.viewers += 1
                     try:
                         while True:
                             with feed.cond:
@@ -171,6 +175,8 @@ class FeedServer:
                                              + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return
+                    finally:
+                        feed.viewers -= 1
                 elif self.path in ("/", "/index.html"):
                     body = (b"<!doctype html><title>PhoneCam</title><body style='margin:0;background:#000'>"
                             b"<img src='/video' style='width:100vw;height:100vh;object-fit:contain'>")
@@ -193,7 +199,8 @@ class FeedServer:
 
 
 # ===================================================================== engine
-ROTATE = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_90}
+# phone reports how far (clockwise) the picture must be turned to be upright
+ROTATE = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 
 
 class Engine:
@@ -219,6 +226,16 @@ class Engine:
         self._reopen = threading.Event()
         self._launched_for = set()
         self.log = queue.Queue()
+        self.phone = None               # latest state dict from the phone (caps, settings, lenses…)
+        self.phone_version = 0          # bumps on every new state
+        self._sock = None
+        self._send_lock = threading.Lock()
+        self._last_rot = 0
+        self._last_mirror = False
+        self.proc_ms = 0.0               # PC time per frame (decode + webcam + preview)
+        self._src_wh = (0, 0)
+        self._canvas = None
+        self._last_preview = 0.0
 
     # ---- control
     def start(self):
@@ -308,6 +325,34 @@ class Engine:
                     self._set_status(f"Waiting for stream on {self.host}:{PHONE_PORT}…")
                 time.sleep(1)
 
+    # ---- commands to the phone
+    def send(self, cmd: dict):
+        s = self._sock
+        if not s:
+            return
+        try:
+            with self._send_lock:
+                s.sendall(json.dumps(cmd).encode() + b"\n")
+        except OSError:
+            pass
+
+    def _ack(self):
+        s = self._sock
+        if s:
+            try:
+                with self._send_lock:
+                    s.sendall(b'{"a":1}\n')
+            except OSError:
+                pass
+
+    def set(self, **kv):
+        self.send({"set": kv})
+
+    def tap(self, x, y):
+        """Focus at (x, y) given in 0..1 coordinates of the picture as shown on the PC."""
+        u, v = display_to_raw(x, y, self._last_rot, self._last_mirror)
+        self.send({"tap": [round(u, 4), round(v, 4)]})
+
     def _stream(self):
         with socket.create_connection((self.host, PHONE_PORT), timeout=3) as s:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -316,55 +361,126 @@ class Engine:
             hdr = f.read(5)
             if len(hdr) < 5 or hdr[:4] != b"PCAM":
                 raise ConnectionError("phone app not ready")
+            if hdr[4] != 2:
+                raise ConnectionError("please update the PhoneCam app on the phone")
+            self._sock = s
             self.connected = True
-            self._set_status("● Live - phone camera is streaming")
+            self._set_status("Live")
             n, t0 = 0, time.monotonic()
-            while not self._stop.is_set():
-                head = f.read(8)
-                if len(head) < 8:
-                    raise ConnectionError("phone disconnected")
-                length, rotation, flags = struct.unpack(">IHH", head)
-                if length > 64 << 20:
-                    raise ValueError("bad frame")
-                jpg = f.read(length)
-                if len(jpg) < length:
-                    raise ConnectionError("phone disconnected")
-                self._handle(jpg, rotation, bool(flags & 1))
-                n += 1
-                now = time.monotonic()
-                if now - t0 >= 1:
-                    self.fps_now = n / (now - t0)
-                    n, t0 = 0, now
+            try:
+                while not self._stop.is_set():
+                    kind = f.read(1)
+                    if not kind:
+                        raise ConnectionError("phone disconnected")
+                    if kind == b"\x02":
+                        (length,) = struct.unpack(">I", read_exact(f, 4))
+                        self.phone = json.loads(read_exact(f, length))
+                        self.phone_version += 1
+                        continue
+                    if kind != b"\x01":
+                        raise ValueError("bad message")
+                    length, rotation, flags = struct.unpack(">IHH", read_exact(f, 8))
+                    if length > 64 << 20:
+                        raise ValueError("bad frame")
+                    t_start = time.perf_counter()
+                    self._handle(read_exact(f, length), rotation, bool(flags & 1))
+                    self.proc_ms = 0.9 * self.proc_ms + 0.1 * (time.perf_counter() - t_start) * 1000
+                    self._ack()   # lets the phone send the next frame (max 2 in flight -> no lag build-up)
+                    n += 1
+                    now = time.monotonic()
+                    if now - t0 >= 1:
+                        self.fps_now = n / (now - t0)
+                        n, t0 = 0, now
+            finally:
+                self._sock = None
+                self.phone = None
+                self.phone_version += 1
 
     def _handle(self, jpg, rotation, front):
+        """Decode, rotate, mirror, fit to the webcam size and publish. ~5-15 ms at 1080p."""
         if self._reopen.is_set():
             self._reopen.clear()
             self.vcam.open()
             self._report_vcam()
-        img = Image.open(io.BytesIO(jpg))
         w, h = self.vcam.size
-        img.draft("RGB", (w, h))      # fast JPEG downscale while decoding (4K -> 1080p)
-        img = img.convert("RGB")
+        buf = np.frombuffer(jpg, np.uint8)
+        # 4K phone picture into a 1080p webcam: let the JPEG decoder halve it (much faster)
+        sw, sh = self._src_wh
+        flag = cv2.IMREAD_REDUCED_COLOR_2 if min(sw, sh) >= 2 * min(w, h) else cv2.IMREAD_COLOR
+        img = cv2.imdecode(buf, flag)
+        if img is None:
+            return
         rot = (rotation + self.extra_rotate) % 360
         if rot in ROTATE:
-            img = img.transpose(ROTATE[rot])
+            img = cv2.rotate(img, ROTATE[rot])
         mirror = self.mirror == "on" or (self.mirror == "auto" and front)
+        self._last_rot, self._last_mirror = rot, mirror
         if mirror:
-            img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-        self.src_size = f"{img.width}x{img.height}"
-        out = img if img.size == (w, h) else ImageOps.pad(img, (w, h), Image.Resampling.BILINEAR, color=(0, 0, 0))
-        self.vcam.send(np.asarray(out))
-        if self.feed:
-            if rot == 0 and not mirror:
+            img = cv2.flip(img, 1)
+        ih, iw = img.shape[:2]
+        scale_back = 2 if flag == cv2.IMREAD_REDUCED_COLOR_2 else 1
+        self._src_wh = (iw * scale_back, ih * scale_back) if rot in (0, 180) else (ih * scale_back, iw * scale_back)
+        self.src_size = f"{iw * scale_back}x{ih * scale_back}"
+
+        if self.vcam.cam:
+            self.vcam.send(fit(img, w, h, self._canvas_for(w, h)))
+        if self.feed and self.feed.viewers:
+            if rot == 0 and not mirror and scale_back == 1:
                 self.feed.publish(jpg)
             else:
-                b = io.BytesIO()
-                img.save(b, "JPEG", quality=90)
-                self.feed.publish(b.getvalue())
-        small = img.copy()
-        small.thumbnail((640, 360))
-        with self.preview_lock:
-            self.preview = small
+                ok, enc = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+                if ok:
+                    self.feed.publish(enc.tobytes())
+        now = time.monotonic()
+        if now - self._last_preview >= 1 / 30:         # the window never needs more than 30 fps
+            self._last_preview = now
+            s = min(1.0, 960 / max(iw, ih))
+            small = cv2.resize(img, (int(iw * s), int(ih * s)), interpolation=cv2.INTER_AREA) if s < 1 else img
+            pv = Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+            with self.preview_lock:
+                self.preview = pv
+
+    def _canvas_for(self, w, h):
+        c = self._canvas
+        if c is None or c.shape[:2] != (h, w):
+            c = self._canvas = np.zeros((h, w, 3), np.uint8)
+        return c
+
+
+def fit(img, w, h, canvas):
+    """Scale img to fit w x h keeping its shape; black bars go in the reusable canvas."""
+    ih, iw = img.shape[:2]
+    if (iw, ih) == (w, h):
+        return img
+    s = min(w / iw, h / ih)
+    nw, nh = max(1, round(iw * s)), max(1, round(ih * s))
+    resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
+    if (nw, nh) == (w, h):
+        return resized
+    canvas[:] = 0
+    x, y = (w - nw) // 2, (h - nh) // 2
+    canvas[y:y + nh, x:x + nw] = resized
+    return canvas
+
+
+def read_exact(f, n):
+    b = f.read(n)
+    if len(b) < n:
+        raise ConnectionError("phone disconnected")
+    return b
+
+
+def display_to_raw(x, y, rot, mirror):
+    """Map a point on the shown picture back to the phone's raw (unrotated) frame."""
+    if mirror:
+        x = 1 - x
+    if rot == 90:
+        return y, 1 - x
+    if rot == 180:
+        return 1 - x, 1 - y
+    if rot == 270:
+        return 1 - y, x
+    return x, y
 
 
 def vcam_help():
@@ -378,89 +494,6 @@ def vcam_help():
                 "(approve the system extension), quit OBS, then restart PhoneCam.")
     return ("To get the webcam run once: sudo apt install v4l2loopback-dkms && "
             "sudo modprobe v4l2loopback devices=1 exclusive_caps=1 card_label=PhoneCam")
-
-
-# ===================================================================== GUI
-def run_gui(engine: Engine):
-    import tkinter as tk
-    from tkinter import ttk
-    from PIL import ImageTk
-
-    root = tk.Tk()
-    root.title(APP_NAME)
-    root.geometry("700x620")
-    root.minsize(520, 480)
-
-    status = tk.StringVar(value=engine.status)
-    info = tk.StringVar()
-    ttk.Label(root, textvariable=status, font=("", 12, "bold")).pack(pady=(10, 2))
-    ttk.Label(root, textvariable=info).pack()
-
-    canvas = tk.Label(root, bg="#111", width=640, height=360)
-    canvas.pack(padx=10, pady=8, fill="both", expand=True)
-
-    opts = ttk.Frame(root)
-    opts.pack(fill="x", padx=10)
-    ttk.Label(opts, text="Webcam size").grid(row=0, column=0, sticky="w")
-    size_var = tk.StringVar(value=engine.size_name)
-    size_box = ttk.Combobox(opts, textvariable=size_var, values=list(SIZES), state="readonly", width=8)
-    size_box.grid(row=0, column=1, padx=6)
-    size_box.bind("<<ComboboxSelected>>", lambda e: engine.set_size(size_var.get()))
-
-    ttk.Label(opts, text="Mirror").grid(row=0, column=2, sticky="w", padx=(16, 0))
-    mirror_var = tk.StringVar(value=engine.mirror)
-    mb = ttk.Combobox(opts, textvariable=mirror_var, values=["auto", "on", "off"], state="readonly", width=5)
-    mb.grid(row=0, column=3, padx=6)
-    mb.bind("<<ComboboxSelected>>", lambda e: setattr(engine, "mirror", mirror_var.get()))
-
-    ttk.Label(opts, text="Rotate").grid(row=0, column=4, sticky="w", padx=(16, 0))
-    rot_var = tk.StringVar(value=str(engine.extra_rotate))
-    rb = ttk.Combobox(opts, textvariable=rot_var, values=["0", "90", "180", "270"], state="readonly", width=4)
-    rb.grid(row=0, column=5, padx=6)
-    rb.bind("<<ComboboxSelected>>", lambda e: setattr(engine, "extra_rotate", int(rot_var.get())))
-
-    obs_url = f"http://127.0.0.1:{engine.feed_port}/video"
-
-    def copy_url():
-        root.clipboard_clear()
-        root.clipboard_append(obs_url)
-        status.set("OBS URL copied")
-
-    row2 = ttk.Frame(root)
-    row2.pack(fill="x", padx=10, pady=6)
-    ttk.Label(row2, text=f"OBS Media Source URL: {obs_url}").pack(side="left")
-    ttk.Button(row2, text="Copy", command=copy_url).pack(side="left", padx=6)
-
-    logbox = tk.Text(root, height=6, state="disabled", wrap="word")
-    logbox.pack(fill="x", padx=10, pady=(0, 10))
-
-    photo = {"img": None}
-
-    def tick():
-        status.set(engine.status)
-        cam = engine.vcam.name if engine.vcam.cam else "not available (see log)"
-        live = f"   {engine.src_size} @ {engine.fps_now:.0f} fps" if engine.connected else ""
-        info.set(f"Webcam: {cam}{live}")
-        while not engine.log.empty():
-            logbox.configure(state="normal")
-            logbox.insert("end", engine.log.get() + "\n")
-            logbox.see("end")
-            logbox.configure(state="disabled")
-        with engine.preview_lock:
-            pv = engine.preview
-            engine.preview = None
-        if pv is not None:
-            photo["img"] = ImageTk.PhotoImage(pv)
-            canvas.configure(image=photo["img"])
-        root.after(40, tick)
-
-    def on_close():
-        engine.stop()
-        root.destroy()
-
-    root.protocol("WM_DELETE_WINDOW", on_close)
-    tick()
-    root.mainloop()
 
 
 def main():
@@ -486,6 +519,7 @@ def main():
         except KeyboardInterrupt:
             engine.stop()
     else:
+        from gui import run_gui
         run_gui(engine)
 
 

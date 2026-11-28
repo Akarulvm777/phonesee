@@ -5,7 +5,29 @@ It uses the phone's real camera: the main rear lens by default, up to 4K, plus
 ultra-wide, telephoto or front lens, with autofocus, tap-to-focus, zoom and flashlight.
 
 Plug the phone in and it shows up on the PC as a camera that **OBS, Zoom, Teams,
-Discord, Google Meet** and other apps can use.
+Discord, Google Meet** and other apps can use. The PC app is also a live **monitor**
+for the phone camera, and every camera setting can be changed from either the phone or the PC.
+
+| PC app | Phone app | Phone settings |
+|---|---|---|
+| ![PC](docs/pc-app.png) | ![Phone](docs/phone-main.png) | ![Settings](docs/phone-settings.png) |
+
+### Camera controls (phone and PC, kept in sync)
+* **Lens:** main, ultra-wide, telephoto, front. **Quality:** 720p / 1080p / 1440p / 4K. **Frame rate:** 15–60 fps. **Zoom**
+* **Light:** brightness (EV), Manual/Pro mode with **ISO** and **shutter speed**, exposure lock,
+  anti-flicker 50/60 Hz for indoor lights, **flashlight**
+* **Focus:** continuous autofocus, **click/tap a spot to focus**, **manual focus** distance (far → macro)
+* **Color:** white balance presets (daylight, cloudy, shade, warm bulb, fluorescent…), white-balance lock
+* **Image:** stabilization, noise reduction, detail enhancement, image quality
+* Controls a lens can't do are hidden automatically. Settings are remembered.
+
+### Low lag
+* The phone only ever sends the **newest** frame. The PC confirms each frame and at most 2 are on the way,
+  so delay **can't build up**. If the PC is busy, old frames are dropped instead of queued.
+* The phone doesn't encode frames the PC can't take yet (less heat and battery).
+* Measured with the simulator: **~17 ms** from capture to the PC webcam (30 fps, 1080p).
+  The PC app shows its own processing time per frame under the picture.
+* Best results: **1080p at 30 fps**, cable plugged straight into the PC (not a hub), "Image quality" around 85–90.
 
 ```
  Phone (PhoneCam app) ──USB cable (adb)──► PC (PhoneCam app) ──► virtual webcam  → Zoom / Teams / OBS…
@@ -54,18 +76,20 @@ Push a tag like `v1.0.0` to also publish them as a GitHub Release.
 
 ### Tips
 * For a landscape picture, turn the phone sideways (or use *Rotate* on the PC).
-* Phone **Quality** menu: 1080p is the best balance, 4K gives the most detail.
+* Phone **Quality** menu: 1080p is the best balance, 4K gives the most detail but is heavier for the PC.
   The PC **Webcam size** sets what apps see.
-* *Sharpness* changes the JPEG quality. Higher looks better but uses more of the USB link.
-* Tap the phone preview to focus. Tap the status bar to show the controls again after hiding them.
+* *Image quality* changes the JPEG quality. Higher looks better but uses more of the USB link.
+* Tap the phone preview (or click the PC preview) to focus there.
+* The moon button dims the phone screen while streaming (saves battery, less heat).
 * Front camera is mirrored automatically (*Mirror* setting on the PC).
 * Windows installer option "Start with Windows" keeps the camera ready whenever you plug in.
 
 ## Project layout
 
 ```
-android/                 Android app (Kotlin, CameraX) → PhoneCam.apk
-pc/phonecam.py           PC app (Python, Tk GUI, pyvirtualcam, adb)
+android/                 Android app (Kotlin, CameraX, Jetpack Compose) → PhoneCam.apk
+pc/phonecam.py           PC engine: adb, stream, virtual webcam, OBS feed (OpenCV, pyvirtualcam)
+pc/gui.py                PC window (CustomTkinter)
 installer/               Windows Inno Setup script, Linux install script
 tools/fake_phone.py      Simulated phone for testing the PC app without a device
 .github/workflows/       Builds the APK + Windows/macOS/Linux installers
@@ -80,7 +104,16 @@ python pc/phonecam.py              # needs adb on PATH (Android platform-tools)
 cd android && gradle assembleRelease   # needs Android SDK; APK in app/build/outputs/apk/release/
 ```
 
-### Protocol
+### Test without a phone
+```bash
+python tools/fake_phone.py 0 --fast &     # simulated phone, prints measured delay
+python pc/phonecam.py --no-adb
+```
+Phone UI screenshots (no device needed): `cd android && gradle recordRoborazziDebug`, output in `app/build/screens/`.
+
+### Protocol (v2)
 The phone app listens on `127.0.0.1:4747`. The PC runs `adb forward tcp:4747 tcp:4747` and connects.
-The phone sends `"PCAM" + 0x01`, then for each frame: `u32 length, u16 rotation, u16 flags (bit0 = front camera), JPEG`.
-Only the newest frame is sent, so the delay stays low.
+Phone → PC: `"PCAM" + 0x02`, then messages: `0x01` frame (`u32 length, u16 rotation, u16 flags, JPEG`)
+or `0x02` state (`u32 length, JSON` with caps, settings, lenses).
+PC → phone: one JSON per line: `{"set":{…}}`, `{"lens":n}`, `{"resolution":n}`, `{"tap":[u,v]}`, `{"reset":true}`,
+and `{"a":1}` after each processed frame (flow control).

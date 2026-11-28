@@ -1,33 +1,125 @@
 #!/usr/bin/env python3
-"""Simulates the PhoneCam Android app (same wire protocol) for testing the PC app.
+"""Simulates the PhoneCam Android app (same wire protocol, v2) for testing the PC app.
 
     python tools/fake_phone.py &           # pretend phone on 127.0.0.1:4747
     python pc/phonecam.py --no-adb         # PC app connects to it
+
+Commands from the PC are printed and applied to the fake settings, so the
+PC's camera controls can be tested end to end.
 """
-import io, socket, struct, sys, time
+import io
+import json
+import socket
+import struct
+import sys
+import threading
+import time
+
 from PIL import Image, ImageDraw
 
 PORT = 4747
+MAX_IN_FLIGHT = 2          # same flow control as the real app
 rotation = int(sys.argv[1]) if len(sys.argv) > 1 else 90   # phone held upright -> 90
 
+CAPS = {"evSupported": True, "evMin": -12, "evMax": 12, "evStep": 1 / 6, "manualSensor": True,
+        "isoMin": 50, "isoMax": 3200, "expMinNs": 100000, "expMaxNs": 250000000, "aeLock": True,
+        "antibanding": ["auto", "50hz", "60hz", "off"], "manualFocus": True, "minFocusDist": 10.0,
+        "awb": ["auto", "daylight", "cloudy", "shade", "incandescent", "fluorescent"], "awbLock": True,
+        "fps": [15, 24, 30, 60], "stabilization": True, "noise": ["off", "fast", "hq"],
+        "edge": ["off", "fast", "hq"], "zoomMin": 1.0, "zoomMax": 10.0, "hasFlash": True}
+settings = {"ev": 0, "manualExposure": False, "iso": 200, "exposureNs": 16666666, "aeLock": False,
+            "antibanding": "auto", "torch": False, "manualFocus": False, "focus": 0.0, "awb": "auto",
+            "awbLock": False, "fps": 30, "stabilization": False, "jpeg": 88, "noise": "fast",
+            "edge": "fast", "zoom": 1.0}
+state = {"lens": 1, "resolution": 1}
+LENSES = ["Ultra-wide · 13mm · 12 MP", "Main · 24mm · 50 MP", "Telephoto · 70mm · 10 MP", "Front · 25mm · 12 MP"]
+dirty = threading.Event()
+dirty.set()
+permits = threading.Semaphore(MAX_IN_FLIGHT)
+inflight = []              # capture times of frames sent but not yet acknowledged
+lat = []                   # capture -> PC done, in ms
+
+
+def state_msg():
+    st = {"caps": CAPS, "settings": settings, "lenses": LENSES, "lens": state["lens"],
+          "resolutions": ["720p", "1080p", "1440p", "4K"], "resolution": state["resolution"],
+          "device": "Fake Phone (simulator)"}
+    b = json.dumps(st).encode()
+    return b"\x02" + struct.pack(">I", len(b)) + b
+
+
 def frame(i):
-    img = Image.new("RGB", (1920, 1080), (20, 40, 80))
+    level = int(max(0, min(255, 90 + settings["ev"] * 10)))
+    img = Image.new("RGB", (1920, 1080), (level // 4, level // 2, level))
     d = ImageDraw.Draw(img)
     x = (i * 20) % 1920
     d.rectangle([x, 400, x + 200, 680], fill=(255, 200, 0))
-    d.text((40, 40), f"FAKE PHONE frame {i}", fill=(255, 255, 255))
+    d.text((40, 40), f"FAKE PHONE frame {i}  lens={LENSES[state['lens']]}  ev={settings['ev']}", fill=(255, 255, 255))
     d.rectangle([0, 0, 60, 60], fill=(255, 0, 0))  # red marker = sensor top-left
-    b = io.BytesIO(); img.save(b, "JPEG", quality=85); return b.getvalue()
+    b = io.BytesIO()
+    img.save(b, "JPEG", quality=85)
+    return b.getvalue()
 
-srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", PORT)); srv.listen(1)
+
+def reader(c):
+    try:
+        handle_commands(c)
+    except OSError:
+        pass
+
+
+def handle_commands(c):
+    for line in c.makefile("r"):
+        cmd = json.loads(line)
+        if cmd == {"a": 1}:
+            if inflight:
+                lat.append((time.monotonic() - inflight.pop(0)) * 1000)
+                if len(lat) == 60:
+                    lat.sort()
+                    print(f"latency capture->PC webcam: median {lat[30]:.0f} ms, worst {lat[-1]:.0f} ms", flush=True)
+                    lat.clear()
+            permits.release()
+            continue
+        print("PC command:", cmd, flush=True)
+        if "set" in cmd:
+            settings.update(cmd["set"])
+        for k in ("lens", "resolution"):
+            if k in cmd:
+                state[k] = cmd[k]
+        dirty.set()
+
+
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", PORT))
+srv.listen(1)
 print("fake phone listening", flush=True)
 while True:
-    c, _ = srv.accept(); print("PC connected", flush=True)
+    c, _ = srv.accept()
+    print("PC connected", flush=True)
+    threading.Thread(target=reader, args=(c,), daemon=True).start()
     try:
-        c.sendall(b"PCAM\x01"); i = 0
+        c.sendall(b"PCAM\x02")
+        dirty.set()
+        permits = threading.Semaphore(MAX_IN_FLIGHT)
+        inflight.clear()
+        i = 0
+        frames = [frame(k) for k in range(30)] if "--fast" in sys.argv else None
+        next_t = time.monotonic()
         while True:
-            j = frame(i); c.sendall(struct.pack(">IHH", len(j), rotation, 0) + j)
-            i += 1; time.sleep(1 / 30)
+            if dirty.is_set():
+                dirty.clear()
+                c.sendall(state_msg())
+            # camera runs at 30 fps; a frame is only sent when the PC has room for it
+            next_t += 1 / 30
+            time.sleep(max(0, next_t - time.monotonic()))
+            if not permits.acquire(blocking=False):
+                continue                     # PC busy: drop this frame (like the real app)
+            captured = time.monotonic()
+            j = frames[i % 30] if frames else frame(i)
+            inflight.append(captured)
+            c.sendall(b"\x01" + struct.pack(">IHH", len(j), rotation, 0) + j)
+            i += 1
     except OSError:
-        print("PC disconnected", flush=True); c.close()
+        print("PC disconnected", flush=True)
+        c.close()

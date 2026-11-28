@@ -1,3 +1,5 @@
 numpy>=1.26
 pillow>=10.0
+opencv-python-headless>=4.8
 pyvirtualcam>=0.12
+customtkinter>=5.2

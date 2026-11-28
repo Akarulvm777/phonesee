@@ -55,7 +55,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam \
+          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc \
             --add-binary "platform-tools/adb.exe;." \
             --add-binary "platform-tools/AdbWinApi.dll;." \
             --add-binary "platform-tools/AdbWinUsbApi.dll;." \
@@ -73,7 +73,7 @@ jobs:
       - name: Build (macOS)
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam \
+          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc \
             --osx-bundle-identifier com.phonecam.pc \
             --add-binary "platform-tools/adb:." pc/phonecam.py
           mkdir -p dmg && cp -R dist/PhoneCam.app dmg/ && ln -s /Applications dmg/Applications
@@ -85,7 +85,7 @@ jobs:
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: |
-          pyinstaller --noconfirm --onefile --name phonecam --collect-binaries pyvirtualcam \
+          pyinstaller --noconfirm --onefile --name phonecam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc \
             --add-binary "platform-tools/adb:." pc/phonecam.py
           mkdir -p pkg/phonecam && cp dist/phonecam installer/install-linux.sh pkg/phonecam/
           tar -C pkg -czf PhoneCam-Linux.tar.gz phonecam

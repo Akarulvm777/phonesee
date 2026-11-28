@@ -1,295 +1,544 @@
 package com.phonecam.app
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.hardware.camera2.CameraCharacteristics
 import android.os.Bundle
-import android.util.Size
-import android.view.MotionEvent
-import android.view.Surface
-import android.view.View
 import android.view.WindowManager
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.SeekBar
-import android.widget.Spinner
-import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.camera2.interop.Camera2CameraInfo
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraInfo
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.Preview
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
-import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import java.util.concurrent.Executors
-import kotlin.math.abs
-import kotlin.math.sqrt
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 class MainActivity : ComponentActivity() {
-
-    companion object {
-        const val PORT = 4747
-    }
-
-    private data class Lens(val info: CameraInfo, val label: String, val front: Boolean)
-    private data class Res(val label: String, val size: Size)
-
-    private val resolutions = listOf(
-        Res("Full HD 1080p (recommended)", Size(1920, 1080)),
-        Res("HD 720p (smoothest)", Size(1280, 720)),
-        Res("1440p", Size(2560, 1440)),
-        Res("4K 2160p (best detail)", Size(3840, 2160)),
-    )
-
-    private lateinit var previewView: PreviewView
-    private lateinit var status: TextView
-    private lateinit var lensSpinner: Spinner
-    private lateinit var resSpinner: Spinner
-    private lateinit var panel: View
-
-    private val server = StreamServer(PORT)
-    private val encoder = JpegEncoder()
-    private val analysisExecutor = Executors.newSingleThreadExecutor()
-
-    private var provider: ProcessCameraProvider? = null
-    private var camera: Camera? = null
-    private var analysis: ImageAnalysis? = null
-    private var preview: Preview? = null
-    private var lenses: List<Lens> = emptyList()
-    private var lensIndex = 0
-    private var resIndex = 0
-    @Volatile private var jpegQuality = 88
-    @Volatile private var currentFront = false
-    @Volatile private var frameSize = ""
-    private var torchOn = false
+    private lateinit var controller: CameraController
+    private var hasPermission by mutableStateOf(false)
+    private var dimmed by mutableStateOf(false)
 
     private val requestPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) startCamera()
-            else status.text = "Camera permission is needed. Enable it in Settings > Apps > PhoneCam."
+            hasPermission = granted
+            if (granted) controller.start()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        setContentView(R.layout.activity_main)
 
-        previewView = findViewById(R.id.preview)
-        status = findViewById(R.id.status)
-        lensSpinner = findViewById(R.id.lens)
-        resSpinner = findViewById(R.id.resolution)
-        panel = findViewById(R.id.panel)
-
-        resSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
-            resolutions.map { it.label })
-        resSpinner.onItemSelectedListener = onSelect { i ->
-            if (i != resIndex) { resIndex = i; bindCamera() }
+        val previewView = PreviewView(this).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FIT_CENTER
         }
-        lensSpinner.onItemSelectedListener = onSelect { i ->
-            if (i != lensIndex) { lensIndex = i; bindCamera() }
-        }
+        controller = CameraController(this, this, previewView)
+        controller.installTapToFocus()
 
-        findViewById<SeekBar>(R.id.jpeg).setOnSeekBarChangeListener(onSeek { jpegQuality = it })
-        findViewById<SeekBar>(R.id.zoom).setOnSeekBarChangeListener(onSeek {
-            camera?.cameraControl?.setLinearZoom(it / 100f)
-        })
-        findViewById<Button>(R.id.torch).setOnClickListener {
-            val cam = camera ?: return@setOnClickListener
-            if (!cam.cameraInfo.hasFlashUnit()) {
-                Toast.makeText(this, "This lens has no flashlight", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+        hasPermission = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasPermission) controller.start() else requestPermission.launch(Manifest.permission.CAMERA)
+
+        setContent {
+            PhoneCamTheme {
+                if (!hasPermission) PermissionScreen { requestPermission.launch(Manifest.permission.CAMERA) }
+                else CameraScreen(controller, dimmed) { setDim(it) }
             }
-            torchOn = !torchOn
-            cam.cameraControl.enableTorch(torchOn)
-        }
-        findViewById<Button>(R.id.hide).setOnClickListener { panel.visibility = View.GONE }
-        status.setOnClickListener { panel.visibility = View.VISIBLE }
-
-        setupTapToFocus()
-
-        server.onClientChanged = { runOnUiThread { updateStatus() } }
-        server.start()
-
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED) startCamera()
-        else requestPermission.launch(Manifest.permission.CAMERA)
-
-        tickStatus()
-    }
-
-    // ------------------------------------------------------------ camera setup
-    private fun startCamera() {
-        val future = ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            provider = future.get()
-            lenses = listLenses(provider!!)
-            if (lenses.isEmpty()) { status.text = "No camera found"; return@addListener }
-            lensSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
-                lenses.map { it.label })
-            lensIndex = lenses.indexOfFirst { !it.front }.coerceAtLeast(0) // main back camera
-            lensSpinner.setSelection(lensIndex)
-            bindCamera()
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-    private fun listLenses(p: ProcessCameraProvider): List<Lens> {
-        val raw = p.availableCameraInfos.map { info ->
-            val c2 = Camera2CameraInfo.from(info)
-            val front = c2.getCameraCharacteristic(CameraCharacteristics.LENS_FACING) ==
-                CameraCharacteristics.LENS_FACING_FRONT
-            val focal = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
-            val sensor = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-            val pixels = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-            val eq = if (focal != null && sensor != null) {
-                val diag = sqrt(sensor.width * sensor.width + sensor.height * sensor.height)
-                (focal * 43.27f / diag).toInt()
-            } else null
-            val mp = pixels?.let { (it.width.toLong() * it.height / 1_000_000.0) }
-            Triple(info, front, Pair(eq, mp))
-        }
-        val backs = raw.filter { !it.second }
-        // The "main" lens: the back lens whose focal length is closest to a typical 24-28mm.
-        val main = backs.minByOrNull { abs((it.third.first ?: 26) - 26) }
-        val ordered = listOfNotNull(main) + backs.filter { it != main } + raw.filter { it.second }
-        return ordered.map { (info, front, spec) ->
-            val (eq, mp) = spec
-            val kind = when {
-                front -> "Front"
-                info == main?.first -> "Main"
-                eq != null && eq < 20 -> "Ultra-wide"
-                eq != null && eq > 40 -> "Telephoto"
-                else -> "Back"
-            }
-            val details = listOfNotNull(
-                eq?.let { "${it}mm" },
-                mp?.let { "%.0f MP".format(it) },
-            ).joinToString(" · ")
-            Lens(info, if (details.isEmpty()) kind else "$kind ($details)", front)
         }
     }
 
-    private fun bindCamera() {
-        val p = provider ?: return
-        val lens = lenses.getOrNull(lensIndex) ?: return
-        val res = resolutions[resIndex].size
-        currentFront = lens.front
-        torchOn = false
-
-        val selector = ResolutionSelector.Builder()
-            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
-            .setResolutionStrategy(ResolutionStrategy(res,
-                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
-            .setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
-            .build()
-
-        val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
-
-        preview = Preview.Builder()
-            .setResolutionSelector(ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY).build())
-            .setTargetRotation(rotation)
-            .build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-
-        analysis = ImageAnalysis.Builder()
-            .setResolutionSelector(selector)
-            .setTargetRotation(rotation)
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-            .build().also { a ->
-                a.setAnalyzer(analysisExecutor) { image ->
-                    try {
-                        if (server.clientConnected) {
-                            frameSize = "${image.width}x${image.height}"
-                            val jpeg = encoder.encode(image, jpegQuality)
-                            server.publish(StreamServer.Frame(jpeg, image.imageInfo.rotationDegrees, currentFront))
-                        }
-                    } finally {
-                        image.close()
-                    }
-                }
-            }
-
-        try {
-            p.unbindAll()
-            camera = p.bindToLifecycle(this, lens.info.cameraSelector, preview, analysis)
-        } catch (e: Exception) {
-            // Some phones can't run preview + high-res analysis together: drop the preview.
-            try {
-                p.unbindAll()
-                camera = p.bindToLifecycle(this, lens.info.cameraSelector, analysis)
-                Toast.makeText(this, "Preview off to allow this quality", Toast.LENGTH_LONG).show()
-            } catch (e2: Exception) {
-                status.text = "Camera error: ${e2.message}"
-            }
+    private fun setDim(on: Boolean) {
+        dimmed = on
+        window.attributes = window.attributes.apply {
+            screenBrightness = if (on) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        val rotation = previewView.display?.rotation ?: return
-        analysis?.targetRotation = rotation
-        preview?.targetRotation = rotation
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun setupTapToFocus() {
-        previewView.setOnTouchListener { _, ev ->
-            if (ev.action == MotionEvent.ACTION_UP) {
-                val point = previewView.meteringPointFactory.createPoint(ev.x, ev.y)
-                camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
-            }
-            true
-        }
-    }
-
-    // ------------------------------------------------------------ status
-    private var lastFrames = 0L
-    private fun tickStatus() {
-        status.postDelayed({
-            updateStatus()
-            tickStatus()
-        }, 1000)
-    }
-
-    private fun updateStatus() {
-        val frames = server.sentFrames
-        val fps = frames - lastFrames
-        lastFrames = frames
-        status.text = if (server.clientConnected)
-            "● Streaming to PC  $frameSize  $fps fps   (tap to show controls)"
-        else
-            "Waiting for PC… plug in the USB cable and open PhoneCam on the PC"
+        controller.onRotationChanged()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        server.stop()
-        analysisExecutor.shutdown()
-    }
-
-    // ------------------------------------------------------------ small helpers
-    private fun onSelect(f: (Int) -> Unit) = object : AdapterView.OnItemSelectedListener {
-        override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) = f(pos)
-        override fun onNothingSelected(parent: AdapterView<*>?) {}
-    }
-
-    private fun onSeek(f: (Int) -> Unit) = object : SeekBar.OnSeekBarChangeListener {
-        override fun onProgressChanged(sb: SeekBar?, value: Int, fromUser: Boolean) { if (fromUser) f(value) }
-        override fun onStartTrackingTouch(sb: SeekBar?) {}
-        override fun onStopTrackingTouch(sb: SeekBar?) {}
+        controller.release()
     }
 }
+
+// ====================================================================== theme
+private val Accent = Color(0xFF7C9CFF)
+private val Live = Color(0xFF34D399)
+private val Waiting = Color(0xFFFBBF24)
+private val Glass = Color(0xB3121218)
+
+@Composable
+fun PhoneCamTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Accent,
+            onPrimary = Color(0xFF0B1020),
+            secondary = Color(0xFF9AA5C4),
+            surface = Color(0xFF15161C),
+            surfaceContainerLow = Color(0xFF1A1B22),
+            surfaceContainer = Color(0xFF1E2028),
+            surfaceContainerHigh = Color(0xFF252733),
+            background = Color(0xFF0D0E12),
+        ),
+        content = content,
+    )
+}
+
+// ====================================================================== screens
+@Composable
+fun PermissionScreen(onRequest: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(Icons.Rounded.Videocam, null, Modifier.size(72.dp), tint = Accent)
+        Spacer(Modifier.height(16.dp))
+        Text("PhoneCam", fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        Text("Allow camera access to use your phone as a PC webcam.",
+            color = MaterialTheme.colorScheme.secondary)
+        Spacer(Modifier.height(24.dp))
+        Button(onClick = onRequest) { Text("Allow camera") }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CameraScreen(c: CameraController, dimmed: Boolean, onDim: (Boolean) -> Unit) {
+    var showSettings by remember { mutableStateOf(false) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+
+    Box(Modifier.fillMaxSize().background(Color.Black).onSizeChanged { boxSize = it }) {
+        AndroidView({ c.previewView }, Modifier.fillMaxSize())
+
+        // Focus ring where the user tapped
+        c.focusPoint?.let { (fx, fy) ->
+            val density = LocalDensity.current
+            val anim by animateFloatAsState(1f, label = "ring")
+            with(density) {
+                Box(
+                    Modifier
+                        .offset((fx * boxSize.width).toDp() - 36.dp, (fy * boxSize.height).toDp() - 36.dp)
+                        .size(72.dp).scale(anim)
+                        .border(2.dp, Color.White, CircleShape)
+                )
+            }
+        }
+
+        // Top bar
+        Row(
+            Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StatusPill(c)
+            Spacer(Modifier.weight(1f))
+            RoundIcon(Icons.Rounded.DarkMode, "Dim screen") { onDim(true) }
+        }
+
+        c.error?.let {
+            Text(it, Modifier.align(Alignment.Center).background(Glass, RoundedCornerShape(12.dp)).padding(12.dp),
+                color = Color.White)
+        }
+
+        // Bottom controls
+        Column(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
+                .navigationBarsPadding().padding(top = 32.dp, bottom = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (c.caps.evSupported && !c.settings.manualExposure) {
+                QuickBrightness(c)
+                Spacer(Modifier.height(12.dp))
+            }
+            LensSelector(c)
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RoundIcon(
+                    if (c.settings.torch) Icons.Rounded.FlashlightOn else Icons.Rounded.FlashlightOff,
+                    "Flashlight", active = c.settings.torch, enabled = c.caps.hasFlash,
+                ) { c.update { it.copy(torch = !it.torch) } }
+                QualityPicker(c)
+                RoundIcon(Icons.Rounded.Tune, "Camera settings", big = true) { showSettings = true }
+            }
+        }
+
+        // Dim / battery-saver overlay
+        AnimatedVisibility(dimmed, enter = fadeIn(), exit = fadeOut()) {
+            Box(
+                Modifier.fillMaxSize().background(Color.Black)
+                    .clickable(remember { MutableInteractionSource() }, null) { onDim(false) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(if (c.connected) "● Streaming to PC" else "Waiting for PC…",
+                        color = if (c.connected) Live.copy(alpha = .6f) else Color.Gray)
+                    Text("Tap to wake", color = Color.DarkGray, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+
+    if (showSettings) {
+        ModalBottomSheet(
+            onDismissRequest = { showSettings = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            scrimColor = Color.Transparent,
+        ) { SettingsSheet(c) }
+    }
+}
+
+// ====================================================================== pieces
+@Composable
+fun StatusPill(c: CameraController) {
+    val color = if (c.connected) Live else Waiting
+    Row(
+        Modifier.clip(CircleShape).background(Glass).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(color))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (c.connected) "Live  ·  ${c.frameSize}  ·  ${c.fps.roundToInt()} fps"
+            else "Plug the USB cable into your PC",
+            color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
+fun RoundIcon(
+    icon: ImageVector, desc: String, active: Boolean = false, enabled: Boolean = true,
+    big: Boolean = false, onClick: () -> Unit,
+) {
+    val size = if (big) 60.dp else 48.dp
+    FilledIconButton(
+        onClick = onClick, enabled = enabled, modifier = Modifier.size(size),
+        colors = IconButtonDefaults.filledIconButtonColors(
+            containerColor = if (active) Accent else Glass,
+            contentColor = if (active) Color(0xFF0B1020) else Color.White,
+            disabledContainerColor = Glass.copy(alpha = .4f),
+            disabledContentColor = Color.Gray,
+        ),
+    ) { Icon(icon, desc, Modifier.size(if (big) 28.dp else 22.dp)) }
+}
+
+@Composable
+fun LensSelector(c: CameraController) {
+    if (c.lenses.isEmpty()) return
+    Row(
+        Modifier.clip(CircleShape).background(Glass).padding(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        c.lenses.forEachIndexed { i, lens ->
+            val selected = i == c.lensIndex
+            Box(
+                Modifier.size(44.dp).clip(CircleShape)
+                    .background(if (selected) Color.White else Color.Transparent)
+                    .clickable { c.selectLens(i) },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (lens.front) Icon(Icons.Rounded.Cameraswitch, "Front camera",
+                    tint = if (selected) Color.Black else Color.White, modifier = Modifier.size(20.dp))
+                else Text(lens.short, color = if (selected) Color.Black else Color.White,
+                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+fun QualityPicker(c: CameraController) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Surface(
+            onClick = { open = true }, shape = CircleShape, color = Glass,
+            border = BorderStroke(1.dp, Color.White.copy(alpha = .15f)),
+        ) {
+            Row(Modifier.padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.HighQuality, null, tint = Accent, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("${RESOLUTIONS[c.resIndex].short} · ${c.settings.fps}fps", color = Color.White,
+                    fontWeight = FontWeight.SemiBold)
+            }
+        }
+        DropdownMenu(open, { open = false }) {
+            RESOLUTIONS.forEachIndexed { i, r ->
+                DropdownMenuItem(
+                    text = { Text(r.label) },
+                    onClick = { c.selectResolution(i); open = false },
+                    trailingIcon = { if (i == c.resIndex) Icon(Icons.Rounded.Check, null) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun QuickBrightness(c: CameraController) {
+    val caps = c.caps
+    Row(
+        Modifier.padding(horizontal = 32.dp).clip(CircleShape).background(Glass)
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Rounded.WbSunny, "Brightness", tint = Color.White, modifier = Modifier.size(18.dp))
+        Slider(
+            value = c.settings.ev.toFloat(),
+            onValueChange = { v -> c.update { it.copy(ev = v.roundToInt()) } },
+            valueRange = caps.evMin.toFloat()..caps.evMax.toFloat(),
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+        )
+        Text(evText(c.settings.ev, caps.evStep), color = Color.White, fontSize = 12.sp,
+            modifier = Modifier.width(64.dp), maxLines = 1)
+    }
+}
+
+// ====================================================================== settings sheet
+@Composable
+fun SettingsSheet(c: CameraController) {
+    var tab by remember { mutableIntStateOf(0) }
+    val tabs = listOf(
+        "Light" to Icons.Rounded.WbSunny,
+        "Focus" to Icons.Rounded.CenterFocusStrong,
+        "Color" to Icons.Rounded.Palette,
+        "Video" to Icons.Rounded.Videocam,
+    )
+    Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+        Row(Modifier.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Camera settings", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { c.reset() }) {
+                Icon(Icons.Rounded.RestartAlt, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Reset")
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            tabs.forEachIndexed { i, (name, icon) ->
+                val sel = i == tab
+                Surface(
+                    onClick = { tab = i }, shape = RoundedCornerShape(14.dp),
+                    color = if (sel) Accent.copy(alpha = .18f) else MaterialTheme.colorScheme.surfaceContainer,
+                    border = if (sel) BorderStroke(1.dp, Accent) else null,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Column(Modifier.padding(vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(icon, null, tint = if (sel) Accent else Color.White, modifier = Modifier.size(20.dp))
+                        Text(name, fontSize = 12.sp, color = if (sel) Accent else Color.White)
+                    }
+                }
+            }
+        }
+        Column(
+            Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            when (tab) {
+                0 -> LightTab(c)
+                1 -> FocusTab(c)
+                2 -> ColorTab(c)
+                else -> VideoTab(c)
+            }
+        }
+    }
+}
+
+@Composable
+fun LightTab(c: CameraController) {
+    val s = c.settings; val caps = c.caps
+    Choice("Exposure", listOf("auto" to "Auto", "manual" to "Manual (Pro)"),
+        if (s.manualExposure) "manual" else "auto",
+        disabled = if (caps.manualSensor) emptySet() else setOf("manual"),
+    ) { v -> c.update { it.copy(manualExposure = v == "manual") } }
+    if (!caps.manualSensor) Hint("This lens doesn't allow manual ISO/shutter.")
+
+    if (!s.manualExposure) {
+        if (caps.evSupported) SliderRow("Brightness", evText(s.ev, caps.evStep),
+            s.ev.toFloat(), caps.evMin.toFloat()..caps.evMax.toFloat()) { v -> c.update { it.copy(ev = v.roundToInt()) } }
+        if (caps.aeLock) SwitchRow("Lock exposure", "Keep brightness fixed when the scene changes", s.aeLock) { v ->
+            c.update { it.copy(aeLock = v) } }
+    } else {
+        SliderRow("ISO", "${s.iso}", logPos(s.iso.toDouble(), caps.isoMin.toDouble(), caps.isoMax.toDouble()), 0f..1f) { t ->
+            c.update { it.copy(iso = logVal(t, caps.isoMin.toDouble(), caps.isoMax.toDouble()).roundToInt()) } }
+        SliderRow("Shutter speed", shutterText(s.exposureNs),
+            logPos(s.exposureNs.toDouble(), caps.expMinNs.toDouble(), caps.expMaxNs.toDouble()), 0f..1f) { t ->
+            c.update { it.copy(exposureNs = logVal(t, caps.expMinNs.toDouble(), caps.expMaxNs.toDouble()).roundToLong()) } }
+        Hint("Slower than 1/${s.fps} lowers the frame rate.")
+    }
+    if (caps.antibanding.size > 1) Choice("Anti-flicker (indoor lights)",
+        caps.antibanding.map { it to abLabel(it) }, s.antibanding) { v -> c.update { it.copy(antibanding = v) } }
+    if (caps.hasFlash) SwitchRow("Flashlight", "Use the phone's LED as a light", s.torch) { v ->
+        c.update { it.copy(torch = v) } }
+}
+
+@Composable
+fun FocusTab(c: CameraController) {
+    val s = c.settings; val caps = c.caps
+    if (caps.minFocusDist == 0f) { Hint("This lens has fixed focus."); return }
+    Choice("Focus mode", listOf("auto" to "Auto", "manual" to "Manual"),
+        if (s.manualFocus) "manual" else "auto",
+        disabled = if (caps.manualFocus) emptySet() else setOf("manual"),
+    ) { v -> c.update { it.copy(manualFocus = v == "manual") } }
+    if (s.manualFocus) {
+        SliderRow("Focus distance", focusText(s.focus, caps.minFocusDist), s.focus, 0f..1f) { v ->
+            c.update { it.copy(focus = v) } }
+        Row(Modifier.fillMaxWidth()) {
+            Text("Far", color = MaterialTheme.colorScheme.secondary, fontSize = 12.sp)
+            Spacer(Modifier.weight(1f))
+            Text("Near (macro)", color = MaterialTheme.colorScheme.secondary, fontSize = 12.sp)
+        }
+    } else {
+        Hint("Tap anywhere on the preview (here or in the PC app) to focus on that spot.")
+    }
+}
+
+@Composable
+fun ColorTab(c: CameraController) {
+    val s = c.settings; val caps = c.caps
+    Choice("White balance", caps.awb.map { it to awbLabel(it) }, s.awb) { v -> c.update { it.copy(awb = v) } }
+    if (caps.awbLock) SwitchRow("Lock white balance", "Stop colors shifting", s.awbLock) { v ->
+        c.update { it.copy(awbLock = v) } }
+}
+
+@Composable
+fun VideoTab(c: CameraController) {
+    val s = c.settings; val caps = c.caps
+    Choice("Quality", RESOLUTIONS.mapIndexed { i, r -> "$i" to r.short }, "${c.resIndex}") { v ->
+        c.selectResolution(v.toInt()) }
+    if (caps.fps.size > 1) Choice("Frame rate", caps.fps.map { "$it" to "$it fps" }, "${s.fps}") { v ->
+        c.update { it.copy(fps = v.toInt()) } }
+    SliderRow("Image quality", "${s.jpeg}%", s.jpeg.toFloat(), 50f..98f) { v -> c.update { it.copy(jpeg = v.roundToInt()) } }
+    Hint("Higher looks sharper but uses more of the USB link.")
+    if (caps.stabilization || caps.ois) SwitchRow("Stabilization", "Reduce shake (handheld)", s.stabilization) { v ->
+        c.update { it.copy(stabilization = v) } }
+    if (caps.noise.size > 1) Choice("Noise reduction", caps.noise.map { it to modeLabel(it) }, s.noise) { v ->
+        c.update { it.copy(noise = v) } }
+    if (caps.edge.size > 1) Choice("Detail enhancement", caps.edge.map { it to modeLabel(it) }, s.edge) { v ->
+        c.update { it.copy(edge = v) } }
+    if (caps.zoomMax > caps.zoomMin) SliderRow("Zoom", "%.1f×".format(s.zoom), s.zoom, caps.zoomMin..caps.zoomMax) { v ->
+        c.update { it.copy(zoom = v) } }
+}
+
+// ====================================================================== setting widgets
+@Composable
+fun SliderRow(title: String, value: String, v: Float, range: ClosedFloatingPointRange<Float>, steps: Int = 0,
+              onChange: (Float) -> Unit) {
+    Column {
+        Row {
+            Text(title, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.weight(1f))
+            Text(value, color = Accent, fontWeight = FontWeight.SemiBold)
+        }
+        Slider(value = v.coerceIn(range), onValueChange = onChange, valueRange = range, steps = steps)
+    }
+}
+
+@Composable
+fun SwitchRow(title: String, subtitle: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Medium)
+            subtitle?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary) }
+        }
+        Switch(checked, onChange)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun Choice(title: String, options: List<Pair<String, String>>, selected: String,
+           disabled: Set<String> = emptySet(), onSelect: (String) -> Unit) {
+    Column {
+        Text(title, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.height(6.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            options.forEach { (key, label) ->
+                FilterChip(
+                    selected = key == selected, onClick = { onSelect(key) }, label = { Text(label) },
+                    enabled = key !in disabled,
+                    leadingIcon = if (key == selected) {{ Icon(Icons.Rounded.Check, null, Modifier.size(16.dp)) }} else null,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun Hint(text: String) = Text(text, fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+
+// ====================================================================== formatting
+fun evText(ev: Int, step: Float): String {
+    val v = ev * step
+    return if (ev == 0) "0 EV" else "%+.1f EV".format(v)
+}
+
+fun shutterText(ns: Long): String {
+    val s = ns / 1e9
+    return if (s >= 0.3) "%.1fs".format(s) else "1/${(1 / s).roundToInt()}"
+}
+
+fun focusText(f: Float, minFocus: Float): String {
+    val d = f * minFocus
+    return if (d <= 0.01f) "∞" else if (1 / d >= 1) "%.1f m".format(1 / d) else "${(100 / d).roundToInt()} cm"
+}
+
+fun logPos(v: Double, min: Double, max: Double): Float =
+    if (max <= min) 0f else (ln(v / min) / ln(max / min)).toFloat().coerceIn(0f, 1f)
+
+fun logVal(t: Float, min: Double, max: Double): Double = min * (max / min).pow(t.toDouble())
+
+fun awbLabel(k: String) = when (k) {
+    "auto" -> "Auto"; "daylight" -> "Daylight"; "cloudy" -> "Cloudy"; "shade" -> "Shade"
+    "incandescent" -> "Warm bulb"; "fluorescent" -> "Fluorescent"; "warm-fluorescent" -> "Warm fluorescent"
+    "twilight" -> "Twilight"; else -> k
+}
+
+fun abLabel(k: String) = when (k) { "auto" -> "Auto"; "50hz" -> "50 Hz"; "60hz" -> "60 Hz"; else -> "Off" }
+fun modeLabel(k: String) = when (k) { "off" -> "Off"; "fast" -> "Normal"; "hq" -> "High"; else -> k }
