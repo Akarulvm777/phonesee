@@ -13,6 +13,7 @@ DefaultDirName={autopf}\PhoneCam
 DefaultGroupName=PhoneCam
 OutputDir=..\dist-installer
 OutputBaseFilename=PhoneCam-Setup-Windows
+AppVerName=PhoneCam {#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -30,5 +31,11 @@ Name: "{group}\PhoneCam"; Filename: "{app}\PhoneCam.exe"
 Name: "{autodesktop}\PhoneCam"; Filename: "{app}\PhoneCam.exe"; Tasks: desktopicon
 Name: "{userstartup}\PhoneCam"; Filename: "{app}\PhoneCam.exe"; Tasks: autostart
 
+[Setup]
+CloseApplications=yes
+RestartApplications=no
+
 [Run]
 Filename: "{app}\PhoneCam.exe"; Description: "Launch PhoneCam"; Flags: nowait postinstall skipifsilent
+; after an automatic update (silent install) start the new version again
+Filename: "{app}\PhoneCam.exe"; Flags: nowait; Check: WizardSilent

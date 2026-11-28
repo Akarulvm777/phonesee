@@ -18,13 +18,24 @@ android {
         versionCode = appVersion.split(".").let { (a, b, c) -> a.toInt() * 10000 + b.toInt() * 100 + c.toInt() }
         versionName = appVersion
     }
+    // Permanent release key (GitHub secret ANDROID_KEYSTORE_B64 -> file). Same key on every build,
+    // so Android accepts updates over the installed app. Falls back to the debug key locally.
+    val releaseKeystore = System.getenv("ANDROID_KEYSTORE_FILE")?.let { file(it) }?.takeIf { it.exists() }
+    signingConfigs {
+        if (releaseKeystore != null) create("release") {
+            storeFile = releaseKeystore
+            storeType = "pkcs12"
+            storePassword = "phonecam"
+            keyAlias = "phonecam"
+            keyPassword = "phonecam"
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-            // Signed with the debug key so the APK can be installed directly.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
         }
     }
     buildFeatures { compose = true; buildConfig = true }

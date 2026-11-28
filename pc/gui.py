@@ -155,9 +155,10 @@ class MenuRow(ctk.CTkFrame):
 
 
 class App(ctk.CTk):
-    def __init__(self, engine):
+    def __init__(self, engine, updater=None):
         super().__init__(fg_color=BG)
         self.e = engine
+        self.up = updater
         self.title(f"PhoneCam {APP_VERSION}")
         self.geometry("1280x800")
         self.minsize(980, 640)
@@ -193,8 +194,17 @@ class App(ctk.CTk):
         self.device_lbl = ctk.CTkLabel(bar, text="No phone", text_color=MUTED, font=ctk.CTkFont(size=12))
         self.device_lbl.grid(row=1, column=1, sticky="w", padx=12)
 
+        self.update_box = ctk.CTkFrame(bar, fg_color=CARD2, corner_radius=999)
+        self.update_lbl = ctk.CTkLabel(self.update_box, text="", text_color=TEXT, font=ctk.CTkFont(size=12))
+        self.update_lbl.pack(side="left", padx=(14, 8), pady=6)
+        self.update_btn = ctk.CTkButton(self.update_box, text="", width=90, height=26, corner_radius=999,
+                                        fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=BG,
+                                        command=self._update_clicked)
+        self.update_btn.pack(side="left", padx=(0, 6), pady=4)
+        self._update_shown = False
+
         self.pill = ctk.CTkFrame(bar, fg_color=CARD, corner_radius=999)
-        self.pill.grid(row=0, column=2, rowspan=2, sticky="e")
+        self.pill.grid(row=0, column=3, rowspan=2, sticky="e")
         self.dot = ctk.CTkLabel(self.pill, text="●", text_color=WAIT, font=ctk.CTkFont(size=14))
         self.dot.pack(side="left", padx=(14, 4), pady=6)
         self.status_lbl = ctk.CTkLabel(self.pill, text="Starting…", text_color=TEXT,
@@ -459,8 +469,50 @@ class App(ctk.CTk):
     def report_callback_exception(self, exc, val, tb):
         FILE_LOG.write("Window error:\n" + "".join(traceback.format_exception(exc, val, tb)))
 
+    def _update_clicked(self):
+        up = self.up
+        if not up:
+            return
+        if up.state == "ready":
+            if up.install_now():
+                self.after(800, self._close)
+        else:
+            import webbrowser
+            webbrowser.open(up.page)
+
+    def _update_banner(self):
+        up = self.up
+        text, btn = None, None
+        if up and up.state == "downloading":
+            text = f"Downloading update v{up.latest}… {int(up.progress * 100)}%"
+        elif up and up.state == "ready":
+            if not self.e.receiving:                 # not in use: update right away
+                text = f"Installing update v{up.latest}…"
+                if up.install_now():
+                    self.after(1500, self._close)
+            else:
+                text, btn = f"Update v{up.latest} ready", "Restart now"
+        elif up and up.state == "installing":
+            text = f"Installing update v{up.latest}…"
+        elif up and up.state == "available":
+            text, btn = f"New version v{up.latest}", "Download"
+        if text:
+            self.update_lbl.configure(text=text)
+            if btn:
+                self.update_btn.configure(text=btn)
+                self.update_btn.pack(side="left", padx=(0, 6), pady=4)
+            else:
+                self.update_btn.pack_forget()
+            if not self._update_shown:
+                self.update_box.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, 10))
+                self._update_shown = True
+        elif self._update_shown:
+            self.update_box.grid_remove()
+            self._update_shown = False
+
     def _update(self):
         e = self.e
+        self._update_banner()
         live = e.receiving                     # pictures are really arriving
         self.dot.configure(text_color=LIVE if live else WAIT)
         self.status_lbl.configure(text="Live" if live else ("Connected" if e.connected else "Not connected"))
@@ -544,5 +596,8 @@ class App(ctk.CTk):
 
 
 def run_gui(engine):
+    from updater import Updater
     ctk.set_appearance_mode("dark")
-    App(engine).mainloop()
+    up = Updater(APP_VERSION, engine._log)
+    up.start()
+    App(engine, up).mainloop()

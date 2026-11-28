@@ -1,9 +1,11 @@
 name: Build PhoneCam
 
+# Every push to main builds everything. When VERSION changes, a GitHub Release
+# v<VERSION> is published automatically; the PC app updates itself from it and
+# installs the matching phone app over USB.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 
 jobs:
@@ -17,6 +19,17 @@ jobs:
       # The Android SDK is preinstalled on GitHub's Ubuntu runners (ANDROID_HOME).
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.14.3" }
+      - name: Permanent signing key
+        env:
+          KEY_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEY_B64" ]; then
+            echo "$KEY_B64" | base64 -d > "$RUNNER_TEMP/phonecam.p12"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/phonecam.p12" >> "$GITHUB_ENV"
+            echo "Signing with the permanent release key"
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 secret not set - APK is signed with a temporary key, phone updates over the old app will need a reinstall"
+          fi
       - name: Build APK
         run: gradle -p android assembleRelease --no-daemon
       - name: Rename
@@ -26,6 +39,7 @@ jobs:
 
   pc:
     name: PC app (${{ matrix.os }})
+    needs: android
     strategy:
       fail-fast: false
       matrix:
@@ -37,6 +51,8 @@ jobs:
           - os: ubuntu-latest
             tools: linux
     runs-on: ${{ matrix.os }}
+    env:
+      SEP: ${{ runner.os == 'Windows' && ';' || ':' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -50,12 +66,17 @@ jobs:
         run: |
           curl -sSfL -o pt.zip https://dl.google.com/android/repository/platform-tools-latest-${{ matrix.tools }}.zip
           unzip -q pt.zip
+      - name: Get the phone app (bundled so the PC can install it over USB)
+        uses: actions/download-artifact@v4
+        with: { name: PhoneCam-Android, path: . }
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc --add-data "VERSION${{ runner.os == 'Windows' && ';' || ':' }}." \
+          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam \
+            --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk \
+            --paths pc --add-data "VERSION${SEP}." --add-data "PhoneCam.apk${SEP}." \
             --add-binary "platform-tools/adb.exe;." \
             --add-binary "platform-tools/AdbWinApi.dll;." \
             --add-binary "platform-tools/AdbWinUsbApi.dll;." \
@@ -74,11 +95,13 @@ jobs:
       - name: Build (macOS)
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc --add-data "VERSION${{ runner.os == 'Windows' && ';' || ':' }}." \
+          pyinstaller --noconfirm --windowed --name PhoneCam --collect-binaries pyvirtualcam \
+            --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk \
+            --paths pc --add-data "VERSION${SEP}." --add-data "PhoneCam.apk${SEP}." \
             --osx-bundle-identifier com.phonecam.pc \
             --add-binary "platform-tools/adb:." pc/phonecam.py
-          mkdir -p dmg && cp -R dist/PhoneCam.app dmg/ && ln -s /Applications dmg/Applications
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(cat VERSION)" dist/PhoneCam.app/Contents/Info.plist || true
+          mkdir -p dmg && cp -R dist/PhoneCam.app dmg/ && ln -s /Applications dmg/Applications
           hdiutil create -volname PhoneCam -srcfolder dmg -ov -format UDZO PhoneCam-macOS.dmg
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
@@ -87,8 +110,11 @@ jobs:
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: |
-          pyinstaller --noconfirm --onefile --name phonecam --collect-binaries pyvirtualcam --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --paths pc --add-data "VERSION${{ runner.os == 'Windows' && ';' || ':' }}." \
+          pyinstaller --noconfirm --onefile --name phonecam --collect-binaries pyvirtualcam \
+            --collect-data customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk \
+            --paths pc --add-data "VERSION${SEP}." --add-data "PhoneCam.apk${SEP}." \
             --add-binary "platform-tools/adb:." pc/phonecam.py
+          ./dist/phonecam --version
           mkdir -p pkg/phonecam && cp dist/phonecam installer/install-linux.sh pkg/phonecam/
           tar -C pkg -czf PhoneCam-Linux.tar.gz phonecam
       - uses: actions/upload-artifact@v4
@@ -96,13 +122,33 @@ jobs:
         with: { name: PhoneCam-Linux, path: PhoneCam-Linux.tar.gz }
 
   release:
-    name: Publish release
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Publish release (when VERSION changes)
     needs: [android, pc]
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
+      - uses: actions/checkout@v4
+      - name: Is this version already released?
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(cat VERSION | tr -d '[:space:]')
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" >/dev/null 2>&1; then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/download-artifact@v4
+        if: steps.v.outputs.new == 'true'
         with: { path: out, merge-multiple: true }
       - uses: softprops/action-gh-release@v2
-        with: { files: out/* }
+        if: steps.v.outputs.new == 'true'
+        with:
+          tag_name: v${{ steps.v.outputs.version }}
+          name: PhoneCam ${{ steps.v.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          make_latest: "true"
+          body: |
+            **Download for your computer:** Windows → `PhoneCam-Setup-Windows.exe` · Mac → `PhoneCam-macOS.dmg` · Linux → `PhoneCam-Linux.tar.gz`
+
+            The phone app is installed/updated automatically by the PC app when you plug in the phone (or install `PhoneCam.apk` by hand).
+            Already have PhoneCam on your PC? It updates itself.
+          files: out/*

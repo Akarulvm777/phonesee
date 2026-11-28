@@ -11,6 +11,7 @@ import argparse
 import io
 import json
 import os
+import re
 import platform
 import queue
 import shutil
@@ -104,6 +105,24 @@ def find_adb():
         if p.is_file():
             return str(p)
     return None
+
+
+def bundled_apk():
+    """The phone app shipped inside the PC app (so the PC can install/update it over USB)."""
+    for p in (Path(getattr(sys, "_MEIPASS", "")) / "PhoneCam.apk",
+              Path(__file__).resolve().parent / "PhoneCam.apk",
+              Path(__file__).resolve().parent.parent / "android/app/build/outputs/apk/release/app-release.apk"):
+        if p.is_file():
+            return p
+    return None
+
+
+def version_tuple(v):
+    try:
+        t = tuple(int(x) for x in str(v).strip().lstrip("vV").split("."))
+        return t if len(t) == 3 else None
+    except ValueError:
+        return None
 
 
 class Adb:
@@ -296,6 +315,7 @@ class Engine:
         self.receiving = False           # True once camera pictures actually arrive
         self._last_adb_raw = None
         self._no_phone_since = 0.0
+        self._apk_checked = set()
         self.phone_status = {}           # heartbeat from the phone (frames seen/encoded, problems)
         self._last_frame_t = 0.0
         self._frame_errors = 0
@@ -397,6 +417,12 @@ class Engine:
             return False
         self._no_phone_since = 0.0
         serial = ready[0]
+        if serial not in self._apk_checked:
+            self._apk_checked.add(serial)
+            try:
+                self._ensure_phone_app(serial)
+            except Exception:
+                self._log("Phone app install/update failed:\n" + traceback.format_exc())
         code, out = self.adb.run("-s", serial, "forward", f"tcp:{PHONE_PORT}", f"tcp:{PHONE_PORT}")
         if code != 0:
             self._set_status(f"adb forward failed: {out}")
@@ -407,6 +433,37 @@ class Engine:
             self.adb.run("-s", serial, "shell", "am", "start", "-n", f"{PACKAGE}/.MainActivity")
             time.sleep(1.5)
         return True
+
+    def _ensure_phone_app(self, serial):
+        """Install PhoneCam on the phone, or update it, from the copy bundled in this PC app."""
+        apk = bundled_apk()
+        mine = version_tuple(APP_VERSION)
+        _, out = self.adb.run("-s", serial, "shell", "dumpsys", "package", PACKAGE, timeout=20)
+        m = re.search(r"versionName=(\S+)", out)
+        installed = m.group(1) if m else None
+        self._log(f"Phone app installed: {installed or 'no'}; bundled: {APP_VERSION if apk else 'none'}")
+        if not apk:
+            return
+        if installed and (mine is None or (version_tuple(installed) or (0, 0, 0)) >= mine):
+            return                                   # already up to date
+        self._set_status(f"Updating PhoneCam on the phone ({installed} -> {APP_VERSION})…" if installed
+                         else "Installing PhoneCam on the phone…")
+        code, out = self.adb.run("-s", serial, "install", "-r", str(apk), timeout=240)
+        if "Success" not in out and ("UPDATE_INCOMPATIBLE" in out or "signatures do not match" in out.lower()):
+            # old copy was signed with a different key (early test builds): replace it once
+            self._log("Phone app has a different signature - reinstalling it (phone settings will reset)")
+            self.adb.run("-s", serial, "uninstall", PACKAGE, timeout=60)
+            code, out = self.adb.run("-s", serial, "install", str(apk), timeout=240)
+        if "Success" in out:
+            self._log(f"PhoneCam {APP_VERSION} installed on the phone")
+            self._launched_for.discard(serial)
+        else:
+            self._log("Installing the phone app failed:\n" + out)
+            if "USER_RESTRICTED" in out or "INSTALL_CANCELED" in out:
+                self._set_status("The phone blocked the install: allow 'Install via USB' in Developer options, "
+                                 "then unplug and replug")
+                self._apk_checked.discard(serial)
+                time.sleep(3)
 
     def _loop(self):
         while not self._stop.is_set():
