@@ -440,6 +440,12 @@ class Engine:
     def stop(self):
         self._stop.set()
         self.vcam.close()
+        # adb keeps a background server running after we exit; it would lock files for the next update
+        if self.adb and self.use_adb:
+            try:
+                self.adb.run("kill-server", timeout=5)
+            except Exception:
+                pass
 
     def restart_usb(self):
         """Restart the adb server (fixes a stuck USB link) and reopen the app on the phone."""

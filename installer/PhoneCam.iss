@@ -39,3 +39,33 @@ RestartApplications=no
 Filename: "{app}\PhoneCam.exe"; Description: "Launch PhoneCam"; Flags: nowait postinstall skipifsilent
 ; after an automatic update (silent install) start the new version again
 Filename: "{app}\PhoneCam.exe"; Flags: nowait; Check: WizardSilent
+
+[Code]
+{ PhoneCam's bundled adb.exe keeps running as a background server after the app closes.
+  It locks adb.exe / AdbWinApi.dll, so stop it (only PhoneCam's own copy) before copying files. }
+procedure StopPhoneCamAdb();
+var
+  R: Integer;
+  AppDir: String;
+begin
+  AppDir := ExpandConstant('{app}');
+  if FileExists(AppDir + '\_internal\adb.exe') then
+    Exec(AppDir + '\_internal\adb.exe', 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, R);
+  Exec('powershell.exe',
+    '-NoProfile -NonInteractive -Command "Get-Process adb -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Path -like ''' + AppDir + '\*'' } | Stop-Process -Force"',
+    '', SW_HIDE, ewWaitUntilTerminated, R);
+  Sleep(800);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopPhoneCamAdb();
+  Result := '';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    StopPhoneCamAdb();
+end;
