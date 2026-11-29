@@ -413,6 +413,7 @@ class Engine:
         self._wifi_fails = 0
         self._wifi_kind = cfg.get("wifi_kind", "wifi")
         self._ever_connected = False
+        self._last_delay_log = 0.0
         self.phone_status = {}           # heartbeat from the phone (frames seen/encoded, problems)
         self._last_frame_t = 0.0
         self._frame_errors = 0
@@ -727,6 +728,10 @@ class Engine:
         host = host or self.host
         with socket.create_connection((host, PHONE_PORT), timeout=4 if code else 3) as s:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:   # small receive buffer: never a hidden queue of old frames on the PC side
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+            except OSError:
+                pass
             s.settimeout(10)   # the phone sends a heartbeat every second, so 10 s of silence = really gone
             if code:
                 s.sendall(json.dumps({"pair": code}).encode() + b"\n")
@@ -774,6 +779,11 @@ class Engine:
                             self._log(f"Phone reports: {st['problem']} (frames seen {st.get('seen')}, "
                                       f"sent {st.get('encoded')}, errors {st.get('errors')} {st.get('lastError')})")
                         self.phone_status = st
+                        if self.receiving and time.monotonic() - self._last_delay_log > 10:
+                            self._last_delay_log = time.monotonic()
+                            self._log(f"Delay: camera {st.get('camMs')} ms, phone encode {st.get('encMs')} ms, "
+                                      f"{st.get('link')}+PC round trip {st.get('ackMs')} ms, PC processing "
+                                      f"{self.proc_ms:.0f} ms, {self.fps_now:.0f} fps, quality {st.get('jpeg')}%")
                         if time.monotonic() - self._last_frame_t > 2:
                             self.receiving = False
                             self.fps_now = 0.0

@@ -572,7 +572,13 @@ class App(ctk.CTk):
             text=f"✓ Webcam ready: {cam}" if cam else "Webcam not available. " + vcam_help())
         if live:
             via = {"wifi": "Wi-Fi", "tether": "USB tethering"}.get(e.link, "USB")
-            self.info_lbl.configure(text=f"via {via}  ·  {e.src_size}  ·  {e.fps_now:.0f} fps  ·  PC {e.proc_ms:.0f} ms/frame")
+            ps = e.phone_status
+            delay = ""
+            if "camMs" in ps:
+                total = ps.get("camMs", 0) + ps.get("encMs", 0) + ps.get("ackMs", 0)
+                delay = (f"  ·  delay ≈ {total} ms  (camera {ps.get('camMs')} · encode {ps.get('encMs')} · "
+                         f"{'Wi-Fi' if e.link == 'wifi' else 'cable'}+PC {ps.get('ackMs')})")
+            self.info_lbl.configure(text=f"via {via}  ·  {e.src_size}  ·  {e.fps_now:.0f} fps{delay}")
         elif e.connected:
             ps = e.phone_status
             self.info_lbl.configure(text=f"Phone camera frames: {ps.get('seen', '?')}  ·  sent: {ps.get('encoded', '?')}"

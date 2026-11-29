@@ -83,6 +83,12 @@ class CameraController(
     var problem by mutableStateOf<String?>(null)
         private set
 
+    /** Delay meter (ms, smoothed): camera capture -> frame ready, and JPEG encoding time. */
+    @Volatile var cameraMs = 0.0
+        private set
+    @Volatile var encodeMs = 0.0
+        private set
+    @Volatile private var realtimeTimestamps = false
     @Volatile private var framesSeen = 0L
     @Volatile private var framesEncoded = 0L
     @Volatile private var encodeErrors = 0L
@@ -276,7 +282,7 @@ class CameraController(
 
     /** Every second on Wi-Fi: lower picture quality when the link can't keep up, raise it when it can. */
     private fun adaptQuality() {
-        if (!connected || link != "wifi" || !wifiSmooth) return
+        if (!connected || link == "usb" || !wifiSmooth) return
         val ack = server.ackMs
         val target = settings.fps
         val q = liveJpeg
@@ -291,6 +297,9 @@ class CameraController(
 
     private fun checkHealth() {
         adaptQuality()
+        delayText = if (connected && framesEncoded > 0)
+            "camera ${cameraMs.toInt()} ms · encode ${encodeMs.toInt()} ms · ${if (link == "wifi") "Wi-Fi" else "cable"}+PC ${server.ackMs.toInt()} ms"
+        else ""
         val seen = framesSeen
         noFrameSeconds = if (seen == lastSeen && camera != null) noFrameSeconds + 1 else 0
         lastSeen = seen
@@ -307,7 +316,9 @@ class CameraController(
         if (server.clientConnected) server.sendStatus(JSONObject()
             .put("seen", seen).put("encoded", framesEncoded).put("errors", encodeErrors)
             .put("lastError", lastError ?: "").put("problem", problem ?: "")
-            .put("size", lastFrameSize))
+            .put("size", lastFrameSize)
+            .put("camMs", cameraMs.toInt()).put("encMs", encodeMs.toInt()).put("ackMs", server.ackMs.toInt())
+            .put("jpeg", jpegQuality).put("link", link))
     }
 
     // ------------------------------------------------------------------ user actions
@@ -473,6 +484,8 @@ class CameraController(
         val info = lens.info ?: return
         currentFront = lens.front
         caps = Caps.query(info)
+        realtimeTimestamps = usesRealtimeTimestamps(info)
+        cameraMs = 0.0; encodeMs = 0.0
         settings = sanitize(settings.copy(fps = settings.fps.takeIf { it in caps.fps }
             ?: caps.fps.lastOrNull { it <= 30 } ?: caps.fps.first()))
 
@@ -503,7 +516,14 @@ class CameraController(
                     try {
                         if (server.clientConnected && !server.busy) {
                             lastFrameSize = "${image.width}×${image.height}"
+                            // how old is this camera picture already? (sensor timestamp vs. the same clock now)
+                            val now = if (realtimeTimestamps) android.os.SystemClock.elapsedRealtimeNanos() else System.nanoTime()
+                            val age = (now - image.imageInfo.timestamp) / 1e6
+                            if (age in 0.0..5000.0) cameraMs = if (cameraMs == 0.0) age else cameraMs * 0.9 + age * 0.1
+                            val t0 = System.nanoTime()
                             val jpeg = encoder.encode(image, jpegQuality)
+                            val enc = (System.nanoTime() - t0) / 1e6
+                            encodeMs = if (encodeMs == 0.0) enc else encodeMs * 0.9 + enc * 0.1
                             server.publish(StreamServer.Frame(jpeg, image.imageInfo.rotationDegrees, currentFront))
                             framesEncoded++
                         }
@@ -547,6 +567,16 @@ class CameraController(
         broadcastStateSoon()
     }
 
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    private fun usesRealtimeTimestamps(info: CameraInfo): Boolean = try {
+        Camera2CameraInfo.from(info).getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+    } catch (_: Exception) { false }
+
+    /** e.g. "camera 45 ms · encode 18 ms · cable/PC 30 ms" (updated every second while streaming) */
+    var delayText by mutableStateOf("")
+        private set
+
     fun onRotationChanged() {
         val rotation = previewView.display?.rotation ?: return
         analysis?.targetRotation = rotation
@@ -560,7 +590,7 @@ class CameraController(
         val s = settings
         val c = caps
         val ctl = cam.cameraControl
-        jpegQuality = if (connected && link == "wifi" && wifiSmooth) minOf(liveJpeg, s.jpeg) else s.jpeg
+        jpegQuality = if (connected && link != "usb" && wifiSmooth) minOf(liveJpeg, s.jpeg) else s.jpeg
 
         ctl.setZoomRatio(s.zoom)
         if (c.hasFlash) ctl.enableTorch(s.torch)

@@ -534,6 +534,7 @@ fun VideoTab(c: CameraController) {
         c.update { it.copy(edge = v) } }
     if (caps.zoomMax > caps.zoomMin) SliderRow("Zoom", "%.1f×".format(s.zoom), s.zoom, caps.zoomMin..caps.zoomMax) { v ->
         c.update { it.copy(zoom = v) } }
+    if (c.delayText.isNotEmpty()) Hint("Delay now: ${c.delayText}")
 }
 
 // ====================================================================== setting widgets

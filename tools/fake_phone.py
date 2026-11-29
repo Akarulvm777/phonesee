@@ -160,6 +160,8 @@ while True:
             if time.monotonic() - last_status >= 1:          # heartbeat, like the real app
                 last_status = time.monotonic()
                 st = {"seen": 0 if "--stall" in sys.argv else i, "encoded": i, "errors": 0, "lastError": "",
+                      "camMs": 35, "encMs": 12, "ackMs": int(sorted(lat)[len(lat) // 2]) if lat else 0, "jpeg": 88,
+                      "link": "tether",
                       "problem": "Camera isn't sending frames" if "--stall" in sys.argv else ""}
                 b = json.dumps(st).encode()
                 c.sendall(b"\x03" + struct.pack(">I", len(b)) + b)
