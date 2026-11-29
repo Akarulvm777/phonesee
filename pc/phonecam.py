@@ -414,6 +414,10 @@ class Engine:
         self._wifi_kind = cfg.get("wifi_kind", "wifi")
         self._ever_connected = False
         self._last_delay_log = 0.0
+        self._usb_fails = 0
+        self._usb_bad_until = 0.0     # adb USB recently failed: don't use / switch to it until then
+        self._tether_bad_until = 0.0  # same for USB tethering
+        self._got_frames = False
         self.phone_status = {}           # heartbeat from the phone (frames seen/encoded, problems)
         self._last_frame_t = 0.0
         self._frame_errors = 0
@@ -607,10 +611,11 @@ class Engine:
                          else "Installing PhoneCam on the phone…")
         code, out = self.adb.run("-s", serial, "install", "-r", str(apk), timeout=240)
         if "Success" not in out and ("UPDATE_INCOMPATIBLE" in out or "signatures do not match" in out.lower()):
-            # old copy was signed with a different key (early test builds): replace it once
-            self._log("Phone app has a different signature - reinstalling it (phone settings will reset)")
-            self.adb.run("-s", serial, "uninstall", PACKAGE, timeout=60)
-            code, out = self.adb.run("-s", serial, "install", str(apk), timeout=240)
+            # A differently signed copy is installed. Never uninstall it by ourselves (that would wipe the
+            # phone's settings and Wi-Fi code); just keep using the app that's there.
+            self._log(f"Phone app {installed} has a different signature than the bundled {APP_VERSION} - "
+                      "leaving it as it is")
+            return
         if "Success" in out:
             self._log(f"PhoneCam {APP_VERSION} installed on the phone")
             self._launched_for.discard(serial)
@@ -624,16 +629,33 @@ class Engine:
 
     def _loop(self):
         while not self._stop.is_set():
-            usb = self.use_adb and self._prepare_usb()
+            usb_ok = time.monotonic() > self._usb_bad_until or not self.wifi_code
+            usb = self.use_adb and usb_ok and self._prepare_usb()
             if usb:                                   # cable: best picture, least delay
                 self._session("127.0.0.1", None, "usb")
+                if self._got_frames:
+                    self._usb_fails = 0
+                else:
+                    # adb sees the phone but no pictures came: after 2 tries use Wi-Fi/tethering for a while
+                    self._usb_fails += 1
+                    if self._usb_fails >= 2 and self.wifi_code:
+                        self._usb_bad_until = time.monotonic() + 90
+                        self._usb_fails = 0
+                        self._log("USB debugging link isn't delivering pictures - using Wi-Fi / tethering for now")
             elif self.wifi_code and not self.wifi_wrong:
                 cands = self._wifi_candidates()
                 if not cands:
                     time.sleep(2)
                     continue
+                if time.monotonic() < self._tether_bad_until:      # tethering failed recently: Wi-Fi first
+                    cands = sorted(cands, key=lambda c: 1 if c[1] == "tether" else 0)
                 for ip, kind in cands:
-                    if self._session(ip, self.wifi_code, kind) or self.wifi_wrong or self._stop.is_set():
+                    connected = self._session(ip, self.wifi_code, kind)
+                    if kind == "tether" and not self._got_frames:
+                        self._tether_bad_until = time.monotonic() + 90
+                        if connected:
+                            self._log("USB tethering link isn't delivering pictures - using Wi-Fi for now")
+                    if (connected and self._got_frames) or self.wifi_wrong or self._stop.is_set():
                         break
                 else:
                     self._wifi_fails = 2              # none answered: search the network again next time
@@ -644,8 +666,9 @@ class Engine:
                 time.sleep(1.5)
 
     def _session(self, host, code, link):
-        """One connection to the phone. Returns True if it connected at all."""
+        """One connection to the phone. Returns True if it connected at all (self._got_frames: pictures came)."""
         was_connected = False
+        self._got_frames = False
         try:
             self._stream(host, code, link)
         except WrongCode:
@@ -683,7 +706,7 @@ class Engine:
         n = 0
         while not done.wait(4):
             n += 1
-            if self.adb:
+            if self.adb and time.monotonic() > self._usb_bad_until:
                 try:
                     devs, _ = self.adb.devices()
                     if any(d[1] == "device" for d in devs):
@@ -692,7 +715,7 @@ class Engine:
                         return
                 except Exception:
                     pass
-            if n % 2 == 0:                                  # every ~8 s: did USB tethering come on?
+            if n % 2 == 0 and time.monotonic() > self._tether_bad_until:   # every ~8 s: USB tethering came on?
                 try:
                     tether = [p for p in discover_phones(timeout=0.8) if p[2] == "tether"]
                 except Exception:
@@ -815,6 +838,7 @@ class Engine:
                     self._last_frame_t = time.monotonic()
                     if not self.receiving:
                         self.receiving = True
+                        self._got_frames = True
                         self._log("Receiving camera pictures")
                         self._set_status("Live")
                     n += 1

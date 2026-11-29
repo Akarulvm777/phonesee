@@ -6,6 +6,7 @@
 
 Test modes:  --stall    connect but never send camera frames (like a stuck camera)
              --corrupt  send a broken frame every 10th frame
+             --usb-broken    with --code: drop "USB" (no-code) connections at once, like a half-working adb link
              --kind-file F   with --code: report the address kind written in file F ("wifi" or "tether")
              --code 123456   Wi-Fi mode: answer discovery on UDP 4748 and require this code
                              (a PC that sends nothing within 0.5 s is treated as USB)
@@ -145,6 +146,9 @@ while True:
             print("PC paired over Wi-Fi", flush=True)
         else:
             print("PC connected without code (USB)", flush=True)
+            if "--usb-broken" in sys.argv:
+                c.close()
+                continue
     print("PC connected", flush=True)
     threading.Thread(target=reader, args=(c,), daemon=True).start()
     try:
